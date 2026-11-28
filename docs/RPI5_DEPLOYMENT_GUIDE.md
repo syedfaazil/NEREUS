@@ -131,41 +131,41 @@ When the benchmark finishes, it outputs a formatted summary table:
 ======================================================================
 
 [1] HARDWARE & SYSTEM STATUS:
-  CPU Utilization   : 88.5%
-  Memory Footprint  : 250.45 MB (Peak RSS)
-  Core Temperature  : 52.4 °C
+  CPU Utilization   : 98.4%
+  Memory Footprint  : 234.92 MB (Peak RSS)
+  Core Temperature  : 58.7 °C
   Throttling Status : 0x0 (Optimal - No Throttling)
 
 [2] ISOLATED MODEL MICRO-BENCHMARKS:
   +----------------------+------------+--------------+-----------+---------+
   | Model                | Batch Size | Mean Latency | P95 Lat.  | FPS     |
   +----------------------+------------+--------------+-----------+---------+
-  | YOLO26n Detector     | 1          |    28.50 ms  |  30.10 ms |   35.1  |
-  | Binary Filter        | 1          |     1.45 ms  |   1.60 ms |  689.6  |
-  | Binary Filter        | 4          |     3.90 ms  |   4.10 ms | 1025.6  |
-  | Binary Filter        | 8          |     6.80 ms  |   7.20 ms | 1176.5  |
-  | MobileNet Classifier | 1          |     6.85 ms  |   7.20 ms |  145.9  |
-  | MobileNet Classifier | 4          |    21.20 ms  |  22.50 ms |  188.7  |
-  | MobileNet Classifier | 8          |    39.50 ms  |  41.00 ms |  202.5  |
+  | YOLO26n Detector     | 1          |    59.82 ms |  60.32 ms |   16.7  |
+  | Binary Filter        | 1          |     2.79 ms |   3.44 ms |  357.9  |
+  | Binary Filter        | 4          |     7.58 ms |   7.65 ms |  527.7  |
+  | Binary Filter        | 8          |    16.19 ms |  16.31 ms |  494.1  |
+  | MobileNet Classifier | 1          |     9.89 ms |  10.04 ms |  101.2  |
+  | MobileNet Classifier | 4          |    38.00 ms |  38.20 ms |  105.3  |
+  | MobileNet Classifier | 8          |    79.37 ms |  79.70 ms |  100.8  |
   +----------------------+------------+--------------+-----------+---------+
 
 [3] END-TO-END PIPELINE MACRO-BENCHMARKS:
-  Total Pipeline Latency : 65.20 ms (P95: 78.4 ms)
-  Full Pipeline FPS      : 15.33 FPS
-  Avg Objects / Frame    : 14.0 detections (5.0 biological)
+  Total Pipeline Latency : 151.6 ms (P95: 245.65 ms)
+  Full Pipeline FPS      : 6.6 FPS
+  Avg Objects / Frame    : 8.8 detections (3.0 biological)
 
   Cascade Stage Breakdown:
-    - Stage 1 Preprocess              :   2.40 ms  ( 3.7%)
-    - Stage 2 Yolo                    :  32.10 ms  (49.2%)
-    - Stage 3 Binary Filter           :   7.50 ms  (11.5%)
-    - Stage 4 Classifier              :  23.20 ms  (35.6%)
+    - Stage 1 Preprocess              :   3.62 ms  ( 2.4%)
+    - Stage 2 Yolo                    :  77.99 ms  (51.4%)
+    - Stage 3 Binary Filter           :  29.44 ms  (19.4%)
+    - Stage 4 Classifier              :  40.53 ms  (26.7%)
 ======================================================================
 ```
 
 ### Key Metrics to Look For:
-1. **Total Pipeline FPS:** Typically 15–25 FPS on Pi 5 CPU depending on organism density per frame.
+1. **Total Pipeline FPS:** Measured **6.6 FPS** (`151.6 ms`/frame) on Pi 5 CPU at ~8.8 detections (3.0 biological) per frame.
 2. **Throttling Status:** Should read `0x0 (Optimal - No Throttling)`. If `0x4` (Currently throttled) or `0x8` (Soft temperature limit) appears, active cooling is required.
-3. **RAM Footprint:** Typically ~250 MB total RSS, leaving over 3.7 GB free on a 4GB Pi.
+3. **RAM Footprint:** Measured **234.92 MB** peak RSS, leaving over 3.7 GB free on a 4GB Pi.
 4. **Structured JSON:** Complete run data is recorded in `benchmark_report.json` for easy plotting and paper documentation.
 
 ---

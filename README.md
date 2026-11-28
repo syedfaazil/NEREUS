@@ -7,7 +7,7 @@
 
 NEREUS (**Next-generation Embedded Recognition & Enumeration of Underwater Species**) is a high-throughput, multi-stage computer vision pipeline engineered to detect, filter, and classify marine zooplankton from microscopic and ZooScan imaging systems.
 
-Designed for field oceanography and autonomous edge deployments, NEREUS achieves **15–24 FPS** on a standard quad-core **Raspberry Pi 5** CPU under full **unquantized FP32 precision**, eliminating cloud connectivity requirements and preserving taxonomic identification accuracy across 120 marine categories.
+Designed for field oceanography and autonomous edge deployments, NEREUS runs end-to-end at **6.6 FPS** (`151.6 ms` per frame) on a standard quad-core **Raspberry Pi 5** CPU under full **unquantized FP32 precision**, eliminating cloud connectivity requirements and preserving taxonomic identification accuracy across 120 marine categories.
 
 ---
 
@@ -39,7 +39,7 @@ High-resolution underwater imaging captures wide macroscopic fields containing m
 │ Stage 2: Binary Gatekeeper Filter (MobileNetV3-Small)            │
 │ • Input: [N, 3, 128, 128] dynamic batch, ImageNet normalized    │
 │ • Rapidly separates true plankton from detritus/bubbles         │
-│ • 94.0% binary validation accuracy, 0.66 ms latency             │
+│ • 94.0% binary validation accuracy, 2.79 ms latency (batch=1)  │
 └─────────────────────────────────────────────────────────────────┘
       │  Passes M biological organisms (discards artifacts)
       ▼
@@ -48,7 +48,7 @@ High-resolution underwater imaging captures wide macroscopic fields containing m
 │ • Input: [M, 3, 224, 224] dynamic batch                         │
 │ • Fused learned contrast preprocessor (γ = 0.7162)              │
 │ • 120-class classification across 980k dataset images           │
-│ • 87.1% top-1 validation accuracy, 2.82 ms latency              │
+│ • 87.1% top-1 validation accuracy, 9.89 ms latency (batch=1)    │
 └─────────────────────────────────────────────────────────────────┘
       │
       ▼
@@ -70,28 +70,29 @@ All models were trained on Amrita HPC using NVIDIA Tesla V100 GPUs on a curated 
 
 | Stage | Model Architecture | Parameters | Input Resolution | Task Accuracy / Metric | Inference Latency (V100 GPU) | Inference Latency (RPi 5 CPU) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Stage 1** | YOLO26n Detector | 2.47M | 416 × 416 | 68.41% mAP@0.5 (173k instances) | 0.9 ms | 13.79 ms |
-| **Stage 2** | Two-Stage Binary Filter | 0.93M | 128 × 128 | 94.0% Val Accuracy (loss 0.144) | 0.2 ms | 0.66 ms |
-| **Stage 3** | MobileNetV4-Conv-Small | 2.65M | 224 × 224 | 87.1% Top-1 Val Accuracy | 0.8 ms | 2.82 ms |
-| **Stage 3 (Pruned)** | MobileNetV4 Structured | 2.08M | 224 × 224 | 85.3% Val Accuracy (21.6% sparse) | 0.6 ms | 2.21 ms |
+| **Stage 1** | YOLO26n Detector | 2.47M | 416 × 416 | 68.41% mAP@0.5 (173k instances) | 0.9 ms | 59.82 ms |
+| **Stage 2** | Two-Stage Binary Filter | 0.93M | 128 × 128 | 94.0% Val Accuracy (loss 0.144) | — | 2.79 ms |
+| **Stage 3** | MobileNetV4-Conv-Small | 2.65M | 224 × 224 | 87.1% Top-1 Val Accuracy | — | 9.89 ms |
+| **Stage 3 (Pruned)** | MobileNetV4 Structured | 2.08M | 224 × 224 | 85.3% Val Accuracy (21.6% sparse) | — | — |
 
 ### 2. Edge Hardware Benchmarks (Raspberry Pi 5)
 
-Evaluated on an unthrottled **Raspberry Pi 5 (ARM Cortex-A76 quad-core @ 2.4 GHz, 8GB RAM)** using `onnxruntime` with ARM XNNPACK multithreading (4 threads) under full FP32 precision:
+Evaluated on a **Raspberry Pi 5 (`aarch64`, quad-core ARM Cortex-A76 @ 2.4 GHz)** using `onnxruntime` with ARM XNNPACK multithreading (4 threads) under full FP32 precision (30 iterations across 5 test frames):
 
 | Benchmark Mode | Workload / Metric | Mean Latency | 95th Percentile | Throughput |
 | :--- | :--- | :--- | :--- | :--- |
-| **Micro-Benchmark** | YOLO26n (Batch = 1) | 13.79 ms | 13.81 ms | 72.5 FPS |
-| **Micro-Benchmark** | Binary Filter (Batch = 1) | 0.66 ms | 0.68 ms | 1,513.3 FPS |
-| **Micro-Benchmark** | Binary Filter (Batch = 4) | 1.59 ms | 1.61 ms | 2,513.8 FPS |
-| **Micro-Benchmark** | Binary Filter (Batch = 8) | 2.67 ms | 2.68 ms | 2,996.6 FPS |
-| **Micro-Benchmark** | MobileNetV4 (Batch = 1) | 2.82 ms | 3.06 ms | 355.2 FPS |
-| **Micro-Benchmark** | MobileNetV4 (Batch = 4) | 9.43 ms | 10.06 ms | 424.0 FPS |
-| **Micro-Benchmark** | MobileNetV4 (Batch = 8) | 19.86 ms | 20.36 ms | 402.7 FPS |
-| **Macro-Benchmark** | **End-to-End Pipeline** | **41.47 ms** | **56.70 ms** | **24.11 FPS** |
+| **Micro-Benchmark** | YOLO26n (Batch = 1) | 59.82 ms | 60.32 ms | 16.7 FPS |
+| **Micro-Benchmark** | Binary Filter (Batch = 1) | 2.79 ms | 3.44 ms | 357.9 FPS |
+| **Micro-Benchmark** | Binary Filter (Batch = 4) | 7.58 ms | 7.65 ms | 527.7 FPS |
+| **Micro-Benchmark** | Binary Filter (Batch = 8) | 16.19 ms | 16.31 ms | 494.1 FPS |
+| **Micro-Benchmark** | MobileNetV4 (Batch = 1) | 9.89 ms | 10.04 ms | 101.2 FPS |
+| **Micro-Benchmark** | MobileNetV4 (Batch = 4) | 38.00 ms | 38.20 ms | 105.3 FPS |
+| **Micro-Benchmark** | MobileNetV4 (Batch = 8) | 79.37 ms | 79.70 ms | 100.8 FPS |
+| **Macro-Benchmark** | **End-to-End Pipeline** | **151.60 ms** | **245.65 ms** | **6.60 FPS** |
 
-* **Memory Footprint:** 250.45 MB peak RSS (leaves >3.7 GB free on 4GB Pi 5).
-* **Thermal Envelope:** 52.4 °C with Raspberry Pi Active Cooler (throttling status `0x0`).
+* **End-to-End Stage Breakdown (avg 8.8 detections, 3.0 biological/frame):** Stage 1 Preprocess `3.62 ms` (2.4%), Stage 2 YOLO + NMS `77.99 ms` (51.4%), Stage 3 Binary Filter `29.44 ms` (19.4%), Stage 4 Classifier `40.53 ms` (26.7%).
+* **Memory Footprint:** 234.92 MB peak RSS (`98.4%` CPU utilization across 4 cores).
+* **Thermal Envelope:** 58.7 °C (throttling status `0x0 (Optimal - No Throttling)`).
 
 ---
 

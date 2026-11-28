@@ -21,6 +21,11 @@ import numpy as np
 import psutil
 import onnxruntime as ort
 
+try:
+    import ncnn
+except ImportError:
+    ncnn = None
+
 
 # -----------------------------------------------------------------------------
 # System Telemetry & Health Monitoring
@@ -111,40 +116,78 @@ def shutil_which(cmd: str) -> Optional[str]:
 # -----------------------------------------------------------------------------
 
 class ONNXPipeline:
-    """Manages ONNX Runtime sessions and executes the multi-stage cascade."""
+    """Manages ONNX/NCNN runtime sessions and executes the multi-stage cascade."""
 
-    def __init__(self, models_dir: str = "models", num_threads: int = 4):
+    def __init__(self, models_dir: str = "models", num_threads: int = 4, yolo_backend: str = "auto"):
         self.models_dir = Path(models_dir)
         self.num_threads = num_threads
 
-        # Configure session options for ARM Cortex-A76
+        # Configure ONNX session options for ARM Cortex-A76
         self.session_opts = ort.SessionOptions()
         self.session_opts.intra_op_num_threads = num_threads
         self.session_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         self.session_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 
-        # Load sessions
-        yolo_path = self.models_dir / "yolo26n_detector.onnx"
+        ncnn_dir = self.models_dir / "yolo26n_ncnn"
+        has_ncnn = (
+            ncnn is not None
+            and (ncnn_dir / "model.ncnn.param").exists()
+            and (ncnn_dir / "model.ncnn.bin").exists()
+        )
+        if yolo_backend == "auto":
+            self.yolo_backend = "ncnn" if has_ncnn else "onnx"
+        elif yolo_backend in ("onnx", "ncnn"):
+            self.yolo_backend = yolo_backend
+        else:
+            raise ValueError(f"Unsupported yolo_backend: {yolo_backend}")
+
         binary_path = self.models_dir / "binary_filter.onnx"
         cls_path = self.models_dir / "mobilenet_classifier.onnx"
-
-        for p in [yolo_path, binary_path, cls_path]:
+        for p in [binary_path, cls_path]:
             if not p.exists():
                 raise FileNotFoundError(f"Required model not found: {p}")
 
-        print(f"[Pipeline] Initializing ONNX Runtime with {num_threads} CPU threads (XNNPACK)...")
         providers = ["CPUExecutionProvider"]
-        self.yolo_sess = ort.InferenceSession(str(yolo_path), self.session_opts, providers=providers)
+        if self.yolo_backend == "ncnn":
+            if not has_ncnn:
+                raise FileNotFoundError(f"NCNN runtime or model missing in {ncnn_dir}")
+            print(f"[Pipeline] Initializing YOLO (NCNN, {num_threads} threads) + ORT Classifiers...")
+            self.yolo_net = ncnn.Net()
+            self.yolo_net.opt.num_threads = num_threads
+            self.yolo_net.opt.use_vulkan_compute = False
+            self.yolo_net.load_param(str(ncnn_dir / "model.ncnn.param"))
+            self.yolo_net.load_model(str(ncnn_dir / "model.ncnn.bin"))
+            self.yolo_ncnn_in = self.yolo_net.input_names()[0]
+            self.yolo_ncnn_out = self.yolo_net.output_names()[0]
+            self.yolo_sess = None
+            self.yolo_input_name = None
+        else:
+            yolo_path = self.models_dir / "yolo26n_detector.onnx"
+            if not yolo_path.exists():
+                raise FileNotFoundError(f"Required model not found: {yolo_path}")
+            print(f"[Pipeline] Initializing ONNX Runtime with {num_threads} CPU threads (XNNPACK)...")
+            self.yolo_sess = ort.InferenceSession(str(yolo_path), self.session_opts, providers=providers)
+            self.yolo_input_name = self.yolo_sess.get_inputs()[0].name
+            self.yolo_net = None
+
         self.binary_sess = ort.InferenceSession(str(binary_path), self.session_opts, providers=providers)
         self.cls_sess = ort.InferenceSession(str(cls_path), self.session_opts, providers=providers)
 
-        self.yolo_input_name = self.yolo_sess.get_inputs()[0].name
         self.binary_input_name = self.binary_sess.get_inputs()[0].name
         self.cls_input_name = self.cls_sess.get_inputs()[0].name
 
         # Normalization constants for Binary Filter
         self.mean = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
         self.std = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1, 1)
+
+    def run_yolo_raw(self, yolo_input: np.ndarray) -> np.ndarray:
+        """Execute Stage 2 YOLO detector using the configured backend."""
+        if self.yolo_backend == "ncnn":
+            with self.yolo_net.create_extractor() as ex:
+                ex.input(self.yolo_ncnn_in, ncnn.Mat(yolo_input[0]).clone())
+                _, mat_out = ex.extract(self.yolo_ncnn_out)
+                return np.array(mat_out)[np.newaxis, ...]
+        return self.yolo_sess.run(None, {self.yolo_input_name: yolo_input})[0]
 
     # ── Preprocessing & Letterboxing ─────────────────────────────────────────
 
@@ -178,44 +221,41 @@ class ONNXPipeline:
         conf_thresh: float = 0.25,
         iou_thresh: float = 0.45,
     ) -> List[Dict[str, Any]]:
-        """Parse YOLO raw output and run OpenCV NMS."""
-        # Output is (1, 132, 3549) -> transpose to (3549, 132)
-        preds = np.transpose(output[0], (1, 0))
-        boxes = preds[:, :4]
-        scores = preds[:, 4:]
-
-        class_ids = np.argmax(scores, axis=1)
-        confidences = np.max(scores, axis=1)
+        """Parse YOLO raw output (1, 132, 3549) using vectorized thresholding before argmax."""
+        raw = output[0]
+        scores = raw[4:, :]  # (128, 3549)
+        confidences = scores.max(axis=0)
 
         mask = confidences >= conf_thresh
         if not np.any(mask):
             return []
 
-        boxes = boxes[mask]
+        # Run argmax only on anchors passing confidence threshold
         confidences = confidences[mask]
-        class_ids = class_ids[mask]
+        class_ids = np.argmax(scores[:, mask], axis=0)
+        boxes = raw[:4, mask]
 
-        # Convert center xywh to xyxy on 416x416
-        cx, cy, w, h = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
-        x1 = cx - w / 2 - pad[0]
-        y1 = cy - h / 2 - pad[1]
-        x2 = cx + w / 2 - pad[0]
-        y2 = cy + h / 2 - pad[1]
+        cx, cy, w, h = boxes[0], boxes[1], boxes[2], boxes[3]
+        half_w = w * 0.5
+        half_h = h * 0.5
+        inv_ratio = 1.0 / ratio
+        x1 = np.clip((cx - half_w - pad[0]) * inv_ratio, 0, orig_shape[1])
+        y1 = np.clip((cy - half_h - pad[1]) * inv_ratio, 0, orig_shape[0])
+        x2 = np.clip((cx + half_w - pad[0]) * inv_ratio, 0, orig_shape[1])
+        y2 = np.clip((cy + half_h - pad[1]) * inv_ratio, 0, orig_shape[0])
 
-        # Rescale to original image shape
-        x1 = np.clip(x1 / ratio, 0, orig_shape[1])
-        y1 = np.clip(y1 / ratio, 0, orig_shape[0])
-        x2 = np.clip(x2 / ratio, 0, orig_shape[1])
-        y2 = np.clip(y2 / ratio, 0, orig_shape[0])
-
-        cv_boxes = [[int(x1[i]), int(y1[i]), int(x2[i] - x1[i]), int(y2[i] - y1[i])] for i in range(len(x1))]
+        x1_i = x1.astype(np.int32)
+        y1_i = y1.astype(np.int32)
+        x2_i = x2.astype(np.int32)
+        y2_i = y2.astype(np.int32)
+        cv_boxes = np.column_stack((x1_i, y1_i, x2_i - x1_i, y2_i - y1_i)).tolist()
         indices = cv2.dnn.NMSBoxes(cv_boxes, confidences.tolist(), conf_thresh, iou_thresh)
 
         detections = []
         if len(indices) > 0:
             for idx in indices.flatten():
                 detections.append({
-                    "bbox": (int(x1[idx]), int(y1[idx]), int(x2[idx]), int(y2[idx])),
+                    "bbox": (int(x1_i[idx]), int(y1_i[idx]), int(x2_i[idx]), int(y2_i[idx])),
                     "confidence": float(confidences[idx]),
                     "class_id": int(class_ids[idx]),
                 })
@@ -231,14 +271,12 @@ class ONNXPipeline:
         # ── Stage 1: Preprocess & Letterbox ──────────────────────────────────
         t0 = time.perf_counter_ns()
         lb_img, ratio, pad = self.letterbox(frame, new_shape=(416, 416))
-        # Convert BGR to RGB, HWC to CHW, normalize to [0, 1]
-        yolo_input = lb_img[:, :, ::-1].transpose(2, 0, 1).astype(np.float32) / 255.0
-        yolo_input = np.expand_dims(yolo_input, axis=0)
+        yolo_input = cv2.dnn.blobFromImage(lb_img, scalefactor=1.0 / 255.0, swapRB=True, crop=False)
         timings["stage1_preprocess_ms"] = (time.perf_counter_ns() - t0) / 1e6
 
         # ── Stage 2: YOLO Detection ──────────────────────────────────────────
         t1 = time.perf_counter_ns()
-        yolo_raw = self.yolo_sess.run(None, {self.yolo_input_name: yolo_input})[0]
+        yolo_raw = self.run_yolo_raw(yolo_input)
         detections = self.postprocess_yolo(yolo_raw, frame.shape[:2], ratio, pad, conf_thresh, iou_thresh)
         timings["stage2_yolo_ms"] = (time.perf_counter_ns() - t1) / 1e6
 
@@ -351,16 +389,16 @@ def run_micro_benchmarks(
     results = {}
 
     # 1. YOLO26n Detector (fixed 416x416, batch=1)
-    print("  -> Benchmarking YOLO26n Detector [1, 3, 416, 416]...")
+    print(f"  -> Benchmarking YOLO26n Detector ({pipeline.yolo_backend.upper()}) [1, 3, 416, 416]...")
     dummy_yolo = np.random.rand(1, 3, 416, 416).astype(np.float32)
     # Warmup
     for _ in range(5):
-        pipeline.yolo_sess.run(None, {pipeline.yolo_input_name: dummy_yolo})
+        pipeline.run_yolo_raw(dummy_yolo)
 
     times = []
     for _ in range(iterations):
         t0 = time.perf_counter_ns()
-        pipeline.yolo_sess.run(None, {pipeline.yolo_input_name: dummy_yolo})
+        pipeline.run_yolo_raw(dummy_yolo)
         times.append((time.perf_counter_ns() - t0) / 1e6)
 
     mean_ms = float(np.mean(times))
@@ -470,7 +508,7 @@ def run_macro_benchmarks(
     }
 
 
-def print_summary_table(micro: Dict[str, Any], macro: Dict[str, Any], telemetry: Dict[str, Any]):
+def print_summary_table(micro: Dict[str, Any], macro: Dict[str, Any], telemetry: Dict[str, Any], yolo_backend: str = "onnx"):
     """Print readable summary tables to terminal."""
     print("\n" + "=" * 70)
     print("           RASPBERRY PI 5 PERFORMANCE BENCHMARK REPORT")
@@ -482,13 +520,15 @@ def print_summary_table(micro: Dict[str, Any], macro: Dict[str, Any], telemetry:
     temp_str = f"{telemetry.get('temperature_c')} °C" if telemetry.get('temperature_c') else "N/A"
     print(f"  Core Temperature  : {temp_str}")
     print(f"  Throttling Status : {telemetry.get('throttled_status')}")
+    print(f"  YOLO Backend      : {yolo_backend.upper()}")
 
     print("\n[2] ISOLATED MODEL MICRO-BENCHMARKS:")
     print("  +----------------------+------------+--------------+-----------+---------+")
     print("  | Model                | Batch Size | Mean Latency | P95 Lat.  | FPS     |")
     print("  +----------------------+------------+--------------+-----------+---------+")
     yolo_stat = micro["yolo"][1]
-    print(f"  | YOLO26n Detector     | 1          | {yolo_stat['mean_ms']:>8.2f} ms | {yolo_stat['p95_ms']:>6.2f} ms | {yolo_stat['fps']:>6.1f}  |")
+    yolo_label = f"YOLO26n ({yolo_backend})"
+    print(f"  | {yolo_label:<20} | 1          | {yolo_stat['mean_ms']:>8.2f} ms | {yolo_stat['p95_ms']:>6.2f} ms | {yolo_stat['fps']:>6.1f}  |")
 
     for bs, stat in micro["binary_filter"].items():
         print(f"  | Binary Filter        | {bs:<10} | {stat['mean_ms']:>8.2f} ms | {stat['p95_ms']:>6.2f} ms | {stat['fps']:>6.1f}  |")
@@ -511,16 +551,18 @@ def print_summary_table(micro: Dict[str, Any], macro: Dict[str, Any], telemetry:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Raspberry Pi 5 ONNX Performance Benchmark")
-    parser.add_argument("--models-dir", type=str, default="models", help="Directory containing ONNX models")
+    parser = argparse.ArgumentParser(description="Raspberry Pi 5 ONNX/NCNN Performance Benchmark")
+    parser.add_argument("--models-dir", type=str, default="models", help="Directory containing ONNX/NCNN models")
     parser.add_argument("--images-dir", type=str, default="test_images", help="Directory containing test images")
     parser.add_argument("--iterations", type=int, default=30, help="Number of benchmark iterations")
     parser.add_argument("--threads", type=int, default=4, help="Number of CPU intra-op threads (default 4)")
+    parser.add_argument("--yolo-backend", type=str, choices=["auto", "onnx", "ncnn"], default="auto",
+                        help="YOLO backend: auto (prefers ncnn), onnx, or ncnn")
     parser.add_argument("--out-report", type=str, default="benchmark_report.json", help="Path to save JSON report")
     args = parser.parse_args()
 
     telemetry = SystemTelemetry()
-    pipeline = ONNXPipeline(models_dir=args.models_dir, num_threads=args.threads)
+    pipeline = ONNXPipeline(models_dir=args.models_dir, num_threads=args.threads, yolo_backend=args.yolo_backend)
 
     # Resolve test images
     img_dir = Path(args.images_dir)
@@ -544,7 +586,7 @@ def main():
     final_telemetry = telemetry.get_stats()
 
     # Print Summary
-    print_summary_table(micro_results, macro_results, final_telemetry)
+    print_summary_table(micro_results, macro_results, final_telemetry, yolo_backend=pipeline.yolo_backend)
 
     # Save JSON Report
     report = {
@@ -553,6 +595,7 @@ def main():
             "num_threads": args.threads,
             "iterations": args.iterations,
             "models_dir": args.models_dir,
+            "yolo_backend": pipeline.yolo_backend,
             "num_test_images": len(images),
         },
         "system_telemetry": final_telemetry,

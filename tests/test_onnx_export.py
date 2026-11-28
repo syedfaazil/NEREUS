@@ -9,6 +9,7 @@ import onnxruntime as ort
 
 from scripts.export_to_onnx import (
     export_yolo,
+    export_yolo_ncnn,
     export_binary_filter,
     export_mobilenet,
 )
@@ -88,6 +89,34 @@ class TestONNXExport(unittest.TestCase):
         ort_out = session.run(None, {input_name: dummy_input.numpy()})[0]
 
         np.testing.assert_allclose(pt_out, ort_out, rtol=1e-3, atol=1e-4)
+
+    def test_export_yolo_ncnn_parity(self):
+        """YOLO NCNN export must produce param/bin and match ONNX FP32 within 5e-4."""
+        import ncnn
+
+        weights_path = Path("runs/detect/runs/detect/zooplankton_yolo26n/weights/best.pt")
+        ncnn_dir = self.test_dir / "yolo_ncnn"
+        export_yolo_ncnn(str(weights_path), str(ncnn_dir), imgsz=416)
+
+        param_file = ncnn_dir / "model.ncnn.param"
+        bin_file = ncnn_dir / "model.ncnn.bin"
+        self.assertTrue(param_file.exists())
+        self.assertTrue(bin_file.exists())
+
+        x = np.random.default_rng(0).random((1, 3, 416, 416), dtype=np.float32)
+
+        ort_sess = ort.InferenceSession("models/onnx/yolo26n_detector.onnx", providers=["CPUExecutionProvider"])
+        ort_out = ort_sess.run(None, {ort_sess.get_inputs()[0].name: x})[0]
+
+        with ncnn.Net() as net:
+            net.load_param(str(param_file))
+            net.load_model(str(bin_file))
+            with net.create_extractor() as ex:
+                ex.input(net.input_names()[0], ncnn.Mat(x[0]).clone())
+                _, mat_out = ex.extract(net.output_names()[0])
+                ncnn_out = np.array(mat_out)[np.newaxis, ...]
+
+        np.testing.assert_allclose(ort_out, ncnn_out, rtol=1e-3, atol=5e-4)
 
 
 if __name__ == "__main__":

@@ -21,6 +21,7 @@ REQUIREMENTS_RPI5_CONTENT = """# ===============================================
 # PlanktonAI Edge Runtime Dependencies - Raspberry Pi 5 (ARM64)
 # =============================================================================
 onnxruntime>=1.16.0
+ncnn>=1.0.20240000
 opencv-python-headless>=4.8.0
 numpy<2.0.0
 psutil>=5.9.0
@@ -58,6 +59,15 @@ def package_bundle(
             shutil.copy2(src, dst)
         else:
             print(f"  WARNING: {src} does not exist yet.")
+
+    # Copy NCNN YOLO detector if exported
+    ncnn_src = models_src.parent / "ncnn" / "yolo26n_detector"
+    if (ncnn_src / "model.ncnn.param").exists() and (ncnn_src / "model.ncnn.bin").exists():
+        ncnn_dst = models_dst / "yolo26n_ncnn"
+        ncnn_dst.mkdir(parents=True, exist_ok=True)
+        for fname in ("model.ncnn.param", "model.ncnn.bin"):
+            shutil.copy2(ncnn_src / fname, ncnn_dst / fname)
+        print("  -> Copying yolo26n_ncnn (model.ncnn.param + model.ncnn.bin)")
 
     # 2. Provision test images
     packaged_count = 0

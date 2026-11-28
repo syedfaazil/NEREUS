@@ -44,6 +44,29 @@ def export_yolo(weights_path: str, output_path: str, imgsz: int = 416) -> str:
     return str(out_p)
 
 
+def export_yolo_ncnn(weights_path: str, output_dir: str, imgsz: int = 416) -> str:
+    """Export YOLO model to unquantized FP32 NCNN (param + bin) for ARM NEON."""
+    print(f"\n[YOLO-NCNN] Loading weights: {weights_path}")
+    weights_p = Path(weights_path)
+    if not weights_p.exists():
+        raise FileNotFoundError(f"YOLO weights not found: {weights_path}")
+
+    model = YOLO(str(weights_p))
+    print(f"[YOLO-NCNN] Exporting to NCNN at imgsz={imgsz} (FP32)...")
+    exported_dir = Path(model.export(format="ncnn", imgsz=imgsz, half=False))
+
+    out_p = Path(output_dir)
+    out_p.mkdir(parents=True, exist_ok=True)
+    for fname in ("model.ncnn.param", "model.ncnn.bin"):
+        src = exported_dir / fname
+        if not src.exists():
+            raise FileNotFoundError(f"Expected NCNN artifact missing: {src}")
+        shutil.copy2(src, out_p / fname)
+
+    print(f"[YOLO-NCNN] Successfully exported: {out_p}")
+    return str(out_p)
+
+
 def export_binary_filter(weights_path: str, output_path: str, input_size: int = 128) -> str:
     """Export TwoStageBinaryFilter to ONNX with dynamic batch axis."""
     print(f"\n[Binary Filter] Loading weights: {weights_path}")
@@ -131,7 +154,8 @@ def export_mobilenet(weights_path: str, output_path: str, num_classes: int = 120
 def main():
     parser = argparse.ArgumentParser(description="Export zooplankton PyTorch models to unquantized FP32 ONNX")
     parser.add_argument("--all", action="store_true", help="Export all models (YOLO, binary filter, classifier)")
-    parser.add_argument("--yolo", action="store_true", help="Export YOLO detector")
+    parser.add_argument("--yolo", action="store_true", help="Export YOLO detector to ONNX")
+    parser.add_argument("--yolo-ncnn", action="store_true", help="Export YOLO detector to NCNN (FP32)")
     parser.add_argument("--binary", action="store_true", help="Export Binary Filter")
     parser.add_argument("--classifier", action="store_true", help="Export MobileNet Classifier")
     parser.add_argument("--yolo-weights", type=str, default="yolo26n.pt", help="Path to YOLO weights (.pt)")
@@ -153,6 +177,10 @@ def main():
 
     if args.all or args.yolo:
         export_yolo(yolo_weights, str(out_dir / "yolo26n_detector.onnx"))
+
+    if args.all or args.yolo_ncnn:
+        ncnn_out = out_dir.parent / "ncnn" / "yolo26n_detector"
+        export_yolo_ncnn(yolo_weights, str(ncnn_out))
 
     if args.all or args.binary:
         export_binary_filter(args.binary_weights, str(out_dir / "binary_filter.onnx"))

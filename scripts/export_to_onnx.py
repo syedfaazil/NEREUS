@@ -6,8 +6,10 @@ Supports dynamic batching on classification models and fuses learned contrast pr
 
 import sys
 import os
+import json
 import argparse
 import shutil
+import tempfile
 from pathlib import Path
 
 # Add project root to path
@@ -151,13 +153,90 @@ def export_mobilenet(weights_path: str, output_path: str, num_classes: int = 120
     return str(out_p)
 
 
+def _export_torch_to_ncnn(model: torch.nn.Module, dummy_input: torch.Tensor, output_dir: str) -> Path:
+    """Trace a PyTorch module via PNNX and emit unquantized FP32 NCNN param + bin."""
+    import pnnx
+
+    out_p = Path(output_dir)
+    out_p.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_p = Path(tmp)
+        pnnx.export(
+            model,
+            str(tmp_p / "model.pt"),
+            dummy_input,
+            ncnnparam=str(out_p / "model.ncnn.param"),
+            ncnnbin=str(out_p / "model.ncnn.bin"),
+            fp16=False,
+        )
+    return out_p
+
+
+def export_binary_filter_ncnn(weights_path: str, output_dir: str, input_size: int = 128) -> str:
+    """Export TwoStageBinaryFilter to unquantized FP32 NCNN."""
+    print(f"\n[Binary Filter-NCNN] Loading weights: {weights_path}")
+    weights_p = Path(weights_path)
+    if not weights_p.exists():
+        raise FileNotFoundError(f"Binary filter weights not found: {weights_path}")
+
+    filter_obj = TwoStageBinaryFilter(model_path=str(weights_p), input_size=input_size, device="cpu")
+    model = filter_obj.model
+    model.eval()
+
+    dummy_input = torch.randn(1, 3, input_size, input_size, dtype=torch.float32)
+    out_p = _export_torch_to_ncnn(model, dummy_input, output_dir)
+    print(f"[Binary Filter-NCNN] Successfully exported: {out_p}")
+    return str(out_p)
+
+
+def export_mobilenet_ncnn(
+    weights_path: str,
+    output_dir: str,
+    num_classes: int = 120,
+    input_size: int = 224,
+) -> str:
+    """Export MobileNetV4 backbone to FP32 NCNN and save ZooScanPreprocessor parameters."""
+    print(f"\n[MobileNet-NCNN] Loading weights: {weights_path}")
+    weights_p = Path(weights_path)
+    if not weights_p.exists():
+        raise FileNotFoundError(f"MobileNet weights not found: {weights_path}")
+
+    classifier = MobileNetClassifier(
+        model_path=str(weights_p),
+        num_classes=num_classes,
+        input_size=input_size,
+        device="cpu",
+        embed_preprocessing=True,
+    )
+    backbone = classifier.model
+    backbone.eval()
+
+    dummy_input = torch.zeros(1, 3, input_size, input_size, dtype=torch.float32)
+    out_p = _export_torch_to_ncnn(backbone, dummy_input, output_dir)
+
+    # Save learned preprocessor parameters so Stage 4 OpenCV LCN matches PyTorch exactly
+    pre = classifier.preprocessor
+    pre_cfg = {
+        "gamma": float(pre.log_gamma.exp().clamp(0.5, 2.0).item()) if pre is not None else 1.0,
+        "clip_limit": float(pre.clip_limit) if pre is not None else 0.03,
+        "lcn_kernel": int(pre.lcn_kernel) if pre is not None else 27,
+        "input_size": int(input_size),
+    }
+    (out_p / "preprocessor_config.json").write_text(json.dumps(pre_cfg, indent=2))
+    print(f"[MobileNet-NCNN] Successfully exported: {out_p} (gamma={pre_cfg['gamma']:.4f})")
+    return str(out_p)
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Export zooplankton PyTorch models to unquantized FP32 ONNX")
-    parser.add_argument("--all", action="store_true", help="Export all models (YOLO, binary filter, classifier)")
+    parser = argparse.ArgumentParser(description="Export zooplankton PyTorch models to unquantized FP32 ONNX / NCNN")
+    parser.add_argument("--all", action="store_true", help="Export all ONNX and NCNN models")
+    parser.add_argument("--ncnn-all", action="store_true", help="Export all 3 models to FP32 NCNN")
     parser.add_argument("--yolo", action="store_true", help="Export YOLO detector to ONNX")
     parser.add_argument("--yolo-ncnn", action="store_true", help="Export YOLO detector to NCNN (FP32)")
-    parser.add_argument("--binary", action="store_true", help="Export Binary Filter")
-    parser.add_argument("--classifier", action="store_true", help="Export MobileNet Classifier")
+    parser.add_argument("--binary", action="store_true", help="Export Binary Filter to ONNX")
+    parser.add_argument("--binary-ncnn", action="store_true", help="Export Binary Filter to NCNN (FP32)")
+    parser.add_argument("--classifier", action="store_true", help="Export MobileNet Classifier to ONNX")
+    parser.add_argument("--classifier-ncnn", action="store_true", help="Export MobileNet Classifier to NCNN (FP32)")
     parser.add_argument("--yolo-weights", type=str, default="yolo26n.pt", help="Path to YOLO weights (.pt)")
     parser.add_argument("--binary-weights", type=str, default="models/binary_filter_best.pt", help="Path to binary filter weights")
     parser.add_argument("--classifier-weights", type=str, default="models/mobilenetv3_classifier_best.pt", help="Path to classifier weights")
@@ -168,6 +247,7 @@ def main():
 
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    ncnn_root = out_dir.parent / "ncnn"
 
     # Prefer runs/ best.pt if exists for YOLO
     yolo_weights = args.yolo_weights
@@ -178,17 +258,22 @@ def main():
     if args.all or args.yolo:
         export_yolo(yolo_weights, str(out_dir / "yolo26n_detector.onnx"))
 
-    if args.all or args.yolo_ncnn:
-        ncnn_out = out_dir.parent / "ncnn" / "yolo26n_detector"
-        export_yolo_ncnn(yolo_weights, str(ncnn_out))
+    if args.all or args.ncnn_all or args.yolo_ncnn:
+        export_yolo_ncnn(yolo_weights, str(ncnn_root / "yolo26n_detector"))
 
     if args.all or args.binary:
         export_binary_filter(args.binary_weights, str(out_dir / "binary_filter.onnx"))
 
+    if args.all or args.ncnn_all or args.binary_ncnn:
+        export_binary_filter_ncnn(args.binary_weights, str(ncnn_root / "binary_filter"))
+
     if args.all or args.classifier:
         export_mobilenet(args.classifier_weights, str(out_dir / "mobilenet_classifier.onnx"), num_classes=args.num_classes)
 
-    print(f"\nAll requested exports complete! Saved to: {out_dir}")
+    if args.all or args.ncnn_all or args.classifier_ncnn:
+        export_mobilenet_ncnn(args.classifier_weights, str(ncnn_root / "mobilenet_classifier"), num_classes=args.num_classes)
+
+    print(f"\nAll requested exports complete! Saved to: {out_dir} & {ncnn_root}")
 
 
 if __name__ == "__main__":

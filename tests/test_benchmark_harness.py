@@ -43,26 +43,34 @@ class TestBenchmarkHarness(unittest.TestCase):
         self.assertIn("total_latency_ms", result)
 
     def test_ncnn_backend_matches_onnx_detections(self):
-        """NCNN YOLO backend and vectorized postprocessing match ONNX detections."""
+        """Full NCNN pipeline (YOLO + Binary Filter + MobileNet) matches ONNX predictions."""
         img = cv2.imread(str(self.test_images_dir / "sample_frame_02.jpg"))
         self.assertIsNotNone(img)
 
-        ort_pipe = ONNXPipeline(models_dir=str(self.models_dir), num_threads=2, yolo_backend="onnx")
-        ncnn_pipe = ONNXPipeline(models_dir=str(self.models_dir), num_threads=2, yolo_backend="ncnn")
+        ort_pipe = ONNXPipeline(
+            models_dir=str(self.models_dir), num_threads=2, yolo_backend="onnx", classifier_backend="onnx"
+        )
+        ncnn_pipe = ONNXPipeline(
+            models_dir=str(self.models_dir), num_threads=2, yolo_backend="ncnn", classifier_backend="ncnn"
+        )
 
         ort_res = ort_pipe.process_frame(img)
         ncnn_res = ncnn_pipe.process_frame(img)
 
         self.assertEqual(ort_res["num_detections"], ncnn_res["num_detections"])
+        self.assertEqual(ort_res["num_biological"], ncnn_res["num_biological"])
         self.assertGreater(ncnn_res["num_detections"], 0)
         for d_ort, d_ncnn in zip(ort_res["detections"], ncnn_res["detections"]):
             self.assertEqual(d_ort["bbox"], d_ncnn["bbox"])
+            self.assertEqual(d_ort["is_plankton"], d_ncnn["is_plankton"])
+            self.assertEqual(d_ort["species_class"], d_ncnn["species_class"])
             self.assertAlmostEqual(d_ort["confidence"], d_ncnn["confidence"], places=3)
 
     def test_run_micro_benchmarks_quick(self):
         """Micro-benchmarking runs and produces structured timing dictionaries."""
         pipeline = ONNXPipeline(models_dir=str(self.models_dir), num_threads=2, yolo_backend="auto")
         self.assertEqual(pipeline.yolo_backend, "ncnn")
+        self.assertEqual(pipeline.classifier_backend, "ncnn")
         results = run_micro_benchmarks(pipeline, iterations=2, batch_sizes=[1, 2])
 
         self.assertIn("yolo", results)

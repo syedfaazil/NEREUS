@@ -49,6 +49,11 @@ class TestPackageBundle(unittest.TestCase):
         self.assertTrue((bundle_dir / "models" / "yolo26n_detector.onnx").exists())
         self.assertTrue((bundle_dir / "models" / "yolo26n_ncnn" / "model.ncnn.param").exists())
         self.assertTrue((bundle_dir / "models" / "yolo26n_ncnn" / "model.ncnn.bin").exists())
+        self.assertTrue((bundle_dir / "models" / "binary_filter_ncnn" / "model.ncnn.param").exists())
+        self.assertTrue((bundle_dir / "models" / "binary_filter_ncnn" / "model.ncnn.bin").exists())
+        self.assertTrue((bundle_dir / "models" / "mobilenet_ncnn" / "model.ncnn.param").exists())
+        self.assertTrue((bundle_dir / "models" / "mobilenet_ncnn" / "model.ncnn.bin").exists())
+        self.assertTrue((bundle_dir / "models" / "mobilenet_ncnn" / "preprocessor_config.json").exists())
         self.assertTrue((bundle_dir / "models" / "binary_filter.onnx").exists())
         self.assertTrue((bundle_dir / "models" / "mobilenet_classifier.onnx").exists())
 

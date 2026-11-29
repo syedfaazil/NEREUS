@@ -60,14 +60,21 @@ def package_bundle(
         else:
             print(f"  WARNING: {src} does not exist yet.")
 
-    # Copy NCNN YOLO detector if exported
-    ncnn_src = models_src.parent / "ncnn" / "yolo26n_detector"
-    if (ncnn_src / "model.ncnn.param").exists() and (ncnn_src / "model.ncnn.bin").exists():
-        ncnn_dst = models_dst / "yolo26n_ncnn"
-        ncnn_dst.mkdir(parents=True, exist_ok=True)
-        for fname in ("model.ncnn.param", "model.ncnn.bin"):
-            shutil.copy2(ncnn_src / fname, ncnn_dst / fname)
-        print("  -> Copying yolo26n_ncnn (model.ncnn.param + model.ncnn.bin)")
+    # Copy NCNN models if exported
+    ncnn_root = models_src.parent / "ncnn"
+    ncnn_mapping = [
+        ("yolo26n_detector", "yolo26n_ncnn", ("model.ncnn.param", "model.ncnn.bin")),
+        ("binary_filter", "binary_filter_ncnn", ("model.ncnn.param", "model.ncnn.bin")),
+        ("mobilenet_classifier", "mobilenet_ncnn", ("model.ncnn.param", "model.ncnn.bin", "preprocessor_config.json")),
+    ]
+    for src_name, dst_name, req_files in ncnn_mapping:
+        ncnn_src = ncnn_root / src_name
+        if all((ncnn_src / f).exists() for f in req_files):
+            ncnn_dst = models_dst / dst_name
+            ncnn_dst.mkdir(parents=True, exist_ok=True)
+            for fname in req_files:
+                shutil.copy2(ncnn_src / fname, ncnn_dst / fname)
+            print(f"  -> Copying {dst_name} ({', '.join(req_files)})")
 
     # 2. Provision test images
     packaged_count = 0

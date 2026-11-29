@@ -56,6 +56,7 @@ class TestPackageBundle(unittest.TestCase):
         self.assertTrue((bundle_dir / "models" / "mobilenet_ncnn" / "preprocessor_config.json").exists())
         self.assertTrue((bundle_dir / "models" / "binary_filter.onnx").exists())
         self.assertTrue((bundle_dir / "models" / "mobilenet_classifier.onnx").exists())
+        self.assertTrue((bundle_dir / "models" / "class_labels_120.json").exists())
 
         # Check test_images
         test_images = list((bundle_dir / "test_images").glob("*.jpg"))

@@ -76,6 +76,11 @@ def package_bundle(
                 shutil.copy2(ncnn_src / fname, ncnn_dst / fname)
             print(f"  -> Copying {dst_name} ({', '.join(req_files)})")
 
+    labels_src = models_src.parent / "class_labels_120.json"
+    if labels_src.exists():
+        shutil.copy2(labels_src, models_dst / "class_labels_120.json")
+        print("  -> Copying class_labels_120.json (120 species labels)")
+
     # 2. Provision test images
     packaged_count = 0
 

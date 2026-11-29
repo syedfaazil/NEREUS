@@ -79,3 +79,4 @@ deployment_rpi5/test_images/*.jpg
 deployment_rpi5/test_images/*.png
 deployment_rpi5/venv_rpi5/
 deployment_rpi5/benchmark_report.json
+deployment_rpi5/outputs/

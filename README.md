@@ -7,7 +7,7 @@
 
 NEREUS (**Next-generation Embedded Recognition & Enumeration of Underwater Species**) is a high-throughput, multi-stage computer vision pipeline engineered to detect, filter, and classify marine zooplankton from microscopic and ZooScan imaging systems.
 
-Designed for field oceanography and autonomous edge deployments, NEREUS runs end-to-end at **6.6 FPS** (`151.6 ms` per frame) on a standard quad-core **Raspberry Pi 5** CPU under full **unquantized FP32 precision**, eliminating cloud connectivity requirements and preserving taxonomic identification accuracy across 120 marine categories.
+Designed for field oceanography and autonomous edge deployments, NEREUS runs end-to-end at **12.86 FPS** (`77.75 ms` per frame) on a standard quad-core **Raspberry Pi 5** CPU under full **unquantized FP32 precision**, eliminating cloud connectivity requirements and preserving taxonomic identification accuracy across 120 marine categories.
 
 ---
 
@@ -39,7 +39,7 @@ High-resolution underwater imaging captures wide macroscopic fields containing m
 │ Stage 2: Binary Gatekeeper Filter (MobileNetV3-Small)            │
 │ • Input: [N, 3, 128, 128] dynamic batch, ImageNet normalized    │
 │ • Rapidly separates true plankton from detritus/bubbles         │
-│ • 94.0% binary validation accuracy, 2.79 ms latency (batch=1)  │
+│ • 94.0% binary validation accuracy, 1.52 ms latency (batch=1)  │
 └─────────────────────────────────────────────────────────────────┘
       │  Passes M biological organisms (discards artifacts)
       ▼
@@ -48,7 +48,7 @@ High-resolution underwater imaging captures wide macroscopic fields containing m
 │ • Input: [M, 3, 224, 224] dynamic batch                         │
 │ • Fused learned contrast preprocessor (γ = 0.7162)              │
 │ • 120-class classification across 980k dataset images           │
-│ • 87.1% top-1 validation accuracy, 9.89 ms latency (batch=1)    │
+│ • 87.1% top-1 validation accuracy, 3.33 ms latency (batch=1)    │
 └─────────────────────────────────────────────────────────────────┘
       │
       ▼
@@ -70,29 +70,29 @@ All models were trained on Amrita HPC using NVIDIA Tesla V100 GPUs on a curated 
 
 | Stage | Model Architecture | Parameters | Input Resolution | Task Accuracy / Metric | Inference Latency (V100 GPU) | Inference Latency (RPi 5 CPU) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Stage 1** | YOLO26n Detector | 2.47M | 416 × 416 | 68.41% mAP@0.5 (173k instances) | 0.9 ms | 59.82 ms |
-| **Stage 2** | Two-Stage Binary Filter | 0.93M | 128 × 128 | 94.0% Val Accuracy (loss 0.144) | — | 2.79 ms |
-| **Stage 3** | MobileNetV4-Conv-Small | 2.65M | 224 × 224 | 87.1% Top-1 Val Accuracy | — | 9.89 ms |
+| **Stage 1** | YOLO26n Detector | 2.47M | 416 × 416 | 68.41% mAP@0.5 (173k instances) | 0.9 ms | 28.44 ms |
+| **Stage 2** | Two-Stage Binary Filter | 0.93M | 128 × 128 | 94.0% Val Accuracy (loss 0.144) | — | 1.52 ms |
+| **Stage 3** | MobileNetV4-Conv-Small | 2.65M | 224 × 224 | 87.1% Top-1 Val Accuracy | — | 3.33 ms |
 | **Stage 3 (Pruned)** | MobileNetV4 Structured | 2.08M | 224 × 224 | 85.3% Val Accuracy (21.6% sparse) | — | — |
 
 ### 2. Edge Hardware Benchmarks (Raspberry Pi 5)
 
-Evaluated on a **Raspberry Pi 5 (`aarch64`, quad-core ARM Cortex-A76 @ 2.4 GHz)** using `onnxruntime` with ARM XNNPACK multithreading (4 threads) under full FP32 precision (30 iterations across 5 test frames):
+Evaluated on a **Raspberry Pi 5 (`aarch64`, quad-core ARM Cortex-A76 @ 2.4 GHz)** using **NCNN** (`ncnn`, 4 threads, FP32) with `onnxruntime` fallback under full FP32 precision (30 iterations across 5 test frames):
 
 | Benchmark Mode | Workload / Metric | Mean Latency | 95th Percentile | Throughput |
 | :--- | :--- | :--- | :--- | :--- |
-| **Micro-Benchmark** | YOLO26n (Batch = 1) | 59.82 ms | 60.32 ms | 16.7 FPS |
-| **Micro-Benchmark** | Binary Filter (Batch = 1) | 2.79 ms | 3.44 ms | 357.9 FPS |
-| **Micro-Benchmark** | Binary Filter (Batch = 4) | 7.58 ms | 7.65 ms | 527.7 FPS |
-| **Micro-Benchmark** | Binary Filter (Batch = 8) | 16.19 ms | 16.31 ms | 494.1 FPS |
-| **Micro-Benchmark** | MobileNetV4 (Batch = 1) | 9.89 ms | 10.04 ms | 101.2 FPS |
-| **Micro-Benchmark** | MobileNetV4 (Batch = 4) | 38.00 ms | 38.20 ms | 105.3 FPS |
-| **Micro-Benchmark** | MobileNetV4 (Batch = 8) | 79.37 ms | 79.70 ms | 100.8 FPS |
-| **Macro-Benchmark** | **End-to-End Pipeline** | **151.60 ms** | **245.65 ms** | **6.60 FPS** |
+| **Micro-Benchmark** | YOLO26n (Batch = 1) | 28.44 ms | 28.70 ms | 35.2 FPS |
+| **Micro-Benchmark** | Binary Filter (Batch = 1) | 1.52 ms | 1.70 ms | 658.9 FPS |
+| **Micro-Benchmark** | Binary Filter (Batch = 4) | 6.53 ms | 7.49 ms | 612.3 FPS |
+| **Micro-Benchmark** | Binary Filter (Batch = 8) | 13.41 ms | 14.65 ms | 596.6 FPS |
+| **Micro-Benchmark** | MobileNetV4 (Batch = 1) | 3.33 ms | 3.44 ms | 300.3 FPS |
+| **Micro-Benchmark** | MobileNetV4 (Batch = 4) | 13.43 ms | 13.58 ms | 297.9 FPS |
+| **Micro-Benchmark** | MobileNetV4 (Batch = 8) | 26.78 ms | 26.93 ms | 298.7 FPS |
+| **Macro-Benchmark** | **End-to-End Pipeline** | **77.75 ms** | **149.39 ms** | **12.86 FPS** |
 
-* **End-to-End Stage Breakdown (avg 8.8 detections, 3.0 biological/frame):** Stage 1 Preprocess `3.62 ms` (2.4%), Stage 2 YOLO + NMS `77.99 ms` (51.4%), Stage 3 Binary Filter `29.44 ms` (19.4%), Stage 4 Classifier `40.53 ms` (26.7%).
-* **Memory Footprint:** 234.92 MB peak RSS (`98.4%` CPU utilization across 4 cores).
-* **Thermal Envelope:** 58.7 °C (throttling status `0x0 (Optimal - No Throttling)`).
+* **End-to-End Stage Breakdown (avg 9.6 detections, 3.2 biological/frame):** Stage 1 Preprocess `1.86 ms` (2.4%), Stage 2 YOLO + NMS `28.91 ms` (37.2%), Stage 3 Binary Filter `18.65 ms` (24.0%), Stage 4 Classifier `28.31 ms` (36.4%).
+* **Memory Footprint:** 127.83 MB peak RSS (`88.4%` CPU utilization across 4 cores).
+* **Thermal Envelope:** 49.9 °C (throttling status `0x0 (Optimal - No Throttling)`).
 
 ---
 
@@ -101,10 +101,11 @@ Evaluated on a **Raspberry Pi 5 (`aarch64`, quad-core ARM Cortex-A76 @ 2.4 GHz)*
 ```text
 sih2026/
 ├── deployment_rpi5/               # Self-contained Raspberry Pi 5 deployment package
-│   ├── benchmark_rpi5.py         # Dual-mode benchmark harness & telemetry logger
+│   ├── benchmark_rpi5.py         # Dual-backend (NCNN / ONNX) benchmark harness & telemetry logger
+│   ├── infer_rpi5.py             # Live edge inference & biodiversity export runner (120 classes)
 │   ├── requirements_rpi5.txt     # Lightweight ARM64 dependencies (Zero PyTorch)
 │   ├── run_benchmark.sh          # One-click automated execution runner
-│   ├── models/                   # Unquantized FP32 ONNX model files
+│   ├── models/                   # Unquantized FP32 NCNN & ONNX model files + 120 class labels
 │   └── test_images/              # Test sample frames & synthetic frame generator
 ├── docs/
 │   ├── README_HPC.md             # PBS cluster job submission and training guide
@@ -190,14 +191,14 @@ print(f"Simpson Dominance (D):     {diversity['simpson_index']:.3f}")
 
 ## Edge Deployment on Raspberry Pi 5
 
-The `deployment_rpi5/` directory is an isolated, self-contained bundle that operates with **zero PyTorch dependencies** using `onnxruntime` optimized for ARM Cortex-A76.
+The `deployment_rpi5/` directory is an isolated, self-contained bundle that operates with **zero PyTorch dependencies** using **NCNN** (`ncnn`, default) with `onnxruntime` fallback optimized for ARM Cortex-A76.
 
-### 1. Export Models to ONNX (Host PC)
+### 1. Export Models to NCNN & ONNX (Host PC)
 
-Export the PyTorch checkpoints into single-file FP32 ONNX graphs with dynamic batching:
+Export the PyTorch checkpoints into single-file FP32 NCNN and ONNX graphs:
 
 ```bash
-python3 scripts/export_to_onnx.py --all --output-dir models/onnx
+python3 scripts/export_to_onnx.py --ncnn-all --output-dir models/onnx
 python3 scripts/package_rpi5_bundle.py --bundle-dir deployment_rpi5 --num-samples 5
 ```
 
@@ -219,7 +220,13 @@ chmod +x run_benchmark.sh
 ./run_benchmark.sh
 ```
 
-The script will automatically configure a virtual environment, install ARM64 wheels, run 50 benchmark iterations, monitor system thermals, and output a structured `benchmark_report.json`.
+The script will automatically configure a virtual environment, install ARM64 wheels, run 30 benchmark iterations (`auto` selects NCNN), monitor system thermals, and output a structured `benchmark_report.json`.
+
+To run live edge inference and export biodiversity CSV/JSON reports (`12.92 FPS` across 120 species labels):
+
+```bash
+./venv_rpi5/bin/python3 infer_rpi5.py --input test_images --output outputs
+```
 
 For detailed hardware configuration and tuning options, consult [`docs/RPI5_DEPLOYMENT_GUIDE.md`](docs/RPI5_DEPLOYMENT_GUIDE.md).
 

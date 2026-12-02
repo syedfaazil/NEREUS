@@ -153,22 +153,73 @@ def export_mobilenet(weights_path: str, output_path: str, num_classes: int = 120
     return str(out_p)
 
 
+def _convert_1d_conv_to_innerproduct(param_path: Path) -> None:
+    """Rewrite 1x1 Convolution layers fed by 1D (GAP/SE) blobs into InnerProduct."""
+    lines = param_path.read_text().splitlines()
+    blobs_1d = set()
+    unary_1d_ops = {"InnerProduct", "ReLU", "HardSwish", "HardSigmoid", "Sigmoid", "Swish", "Clip"}
+    updated = []
+
+    for line in lines:
+        parts = line.split()
+        if not parts:
+            updated.append(line)
+            continue
+        op = parts[0]
+        if len(parts) >= 6:
+            in_cnt = int(parts[2])
+            out_cnt = int(parts[3])
+            in_blobs = parts[4 : 4 + in_cnt]
+            out_blobs = parts[4 + in_cnt : 4 + in_cnt + out_cnt]
+
+            if op == "Pooling" and "4=1" in parts[5:]:
+                blobs_1d.update(out_blobs)
+                updated.append(line)
+                continue
+
+            if op == "Convolution":
+                kv = dict(p.split("=", 1) for p in parts[4 + in_cnt + out_cnt :] if "=" in p)
+                if (
+                    len(in_blobs) == 1
+                    and in_blobs[0] in blobs_1d
+                    and kv.get("1") == "1"
+                    and kv.get("11") == "1"
+                ):
+                    new_kv = [f"0={kv['0']}", f"1={kv.get('5', '0')}", f"2={kv['6']}"]
+                    for k in ("8", "9", "10"):
+                        if k in kv:
+                            new_kv.append(f"{k}={kv[k]}")
+                    header = ["InnerProduct", parts[1], parts[2], parts[3]] + parts[4 : 4 + in_cnt + out_cnt] + new_kv
+                    blobs_1d.update(out_blobs)
+                    updated.append(" ".join(header))
+                    continue
+
+            if op in unary_1d_ops and any(b in blobs_1d for b in in_blobs):
+                blobs_1d.update(out_blobs)
+
+        updated.append(line)
+
+    param_path.write_text("\n".join(updated) + "\n")
+
+
 def _export_torch_to_ncnn(model: torch.nn.Module, dummy_input: torch.Tensor, output_dir: str) -> Path:
     """Trace a PyTorch module via PNNX and emit unquantized FP32 NCNN param + bin."""
     import pnnx
 
     out_p = Path(output_dir)
     out_p.mkdir(parents=True, exist_ok=True)
+    param_file = out_p / "model.ncnn.param"
     with tempfile.TemporaryDirectory() as tmp:
         tmp_p = Path(tmp)
         pnnx.export(
             model,
             str(tmp_p / "model.pt"),
             dummy_input,
-            ncnnparam=str(out_p / "model.ncnn.param"),
+            ncnnparam=str(param_file),
             ncnnbin=str(out_p / "model.ncnn.bin"),
             fp16=False,
         )
+    _convert_1d_conv_to_innerproduct(param_file)
     return out_p
 
 

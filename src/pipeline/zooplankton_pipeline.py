@@ -105,11 +105,11 @@ class ZooplanktonPipeline:
         detections, crops = self.detector.detect(preprocessed, return_crops=True)
         
         # Step 3: Classification
-        classifications = []
-        if crops:
-            for crop in crops:
-                predictions = self.classifier.classify(crop, top_k=top_k_classes)
-                classifications.append(predictions)
+        classifications = (
+            self.classifier.classify_batch(crops, top_k=top_k_classes)
+            if crops
+            else []
+        )
         
         # Combine results
         results = []

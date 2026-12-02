@@ -160,11 +160,31 @@ class DatasetPreparer:
             }, f, indent=2)
         print(f"Hierarchy mapping saved to {hierarchy_file} ({len(self.higher_to_id)} higher-level taxa)")
     
+    def letterbox_image(self, img: np.ndarray, size: int, pad_color: int = 255) -> np.ndarray:
+        """Resize image preserving aspect ratio and pad to square (size x size)."""
+        h, w = img.shape[:2]
+        if h == 0 or w == 0:
+            return np.full((size, size, 3), pad_color, dtype=np.uint8)
+        scale = size / max(h, w)
+        new_w = max(1, int(round(w * scale)))
+        new_h = max(1, int(round(h * scale)))
+        interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+        resized = cv2.resize(img, (new_w, new_h), interpolation=interp)
+        top = (size - new_h) // 2
+        bottom = size - new_h - top
+        left = (size - new_w) // 2
+        right = size - new_w - left
+        value = [pad_color, pad_color, pad_color] if resized.ndim == 3 else pad_color
+        return cv2.copyMakeBorder(
+            resized, top, bottom, left, right, cv2.BORDER_CONSTANT, value=value
+        )
+
     def prepare_classification_dataset(self, 
                                       train_split: float = 0.7,
                                       val_split: float = 0.15,
                                       test_split: float = 0.15,
-                                      sample_fraction: float = 1.0):
+                                      sample_fraction: float = 1.0,
+                                      seed: int = 42):
         """
         Prepare dataset for classification training
         
@@ -173,8 +193,10 @@ class DatasetPreparer:
             val_split: Proportion for validation
             test_split: Proportion for testing
             sample_fraction: Fraction of dataset to use (0.0 to 1.0)
+            seed: Random seed for reproducible splitting
         """
         print("\nPreparing classification dataset...")
+        rng = np.random.default_rng(seed)
         
         # Create directories
         for split in ['train', 'val', 'test']:
@@ -186,11 +208,11 @@ class DatasetPreparer:
         for class_name, class_id in self.class_to_id.items():
             class_dir = self.images_dir / class_name
             if not class_dir.exists(): continue
-            imgs = list(class_dir.glob('*.jpg')) + list(class_dir.glob('*.png'))
+            imgs = sorted(list(class_dir.glob('*.jpg')) + list(class_dir.glob('*.png')))
             if len(imgs) > 0:
                 class_images[class_name] = imgs
 
-        # 2. Group rare classes
+        # 2. Group rare classes (< 5 samples) into rare_species
         rare_images = []
         regular_classes = {}
         for cname, imgs in class_images.items():
@@ -214,15 +236,11 @@ class DatasetPreparer:
                         'num_classes': len(self.class_to_id)
                     }, f, indent=2)
 
-        # 3. Process classes
+        # 3. Split FIRST, then oversample rare_species inside train only (prevents data leakage)
         stats = {'train': 0, 'val': 0, 'test': 0}
         for class_name, images in tqdm(regular_classes.items(), desc="Processing classes"):
-            np.random.shuffle(images)
-            
-            # Oversample rare_species so the model actually learns its features
-            if class_name == 'rare_species' and len(images) < 50:
-                repeats = (50 // len(images)) + 1
-                images = (images * repeats)[:50]
+            perm = rng.permutation(len(images))
+            images = [images[i] for i in perm]
             
             # Subsample if requested
             if sample_fraction < 1.0:
@@ -238,9 +256,13 @@ class DatasetPreparer:
             train_images = images[:n_train]
             val_images = images[n_train:n_train + n_val]
             test_images = images[n_train + n_val:]
+
+            # Oversample rare_species in train split only so val/test stay leak-free
+            if class_name == 'rare_species' and 0 < len(train_images) < 50:
+                repeats = (50 // len(train_images)) + 1
+                train_images = (train_images * repeats)[:50]
             
-            # Copy (and optionally resize) images to respective directories
-            
+            # Copy (and optionally letterbox) images to respective directories
             def process_image(args):
                 split, i, img_path, class_name = args
                 split_class_dir = self.classification_dir / split / class_name
@@ -249,8 +271,7 @@ class DatasetPreparer:
                 if self.resize_to is not None:
                     img = cv2.imread(str(img_path))
                     if img is not None:
-                        img = cv2.resize(img, (self.resize_to, self.resize_to),
-                                         interpolation=cv2.INTER_AREA)
+                        img = self.letterbox_image(img, self.resize_to)
                         cv2.imwrite(str(dst), img,
                                     [cv2.IMWRITE_JPEG_QUALITY, 90])
                     else:
@@ -532,6 +553,8 @@ def main():
                         help='Create prepared_dataset.tar.gz after preparation')
     parser.add_argument('--output-dir', type=str, default=None,
                         help='Directory to extract and prepare datasets (use for fast scratch disk on HPC)')
+    parser.add_argument('--seed', type=int, default=42,
+                        help='Random seed for reproducible train/val/test splitting')
     args = parser.parse_args()
     
     print("=" * 50)
@@ -541,7 +564,7 @@ def main():
     if args.sample < 1.0:
         print(f"NOTE: Using {args.sample*100:.0f}% of the dataset")
     if args.resize:
-        print(f"NOTE: Images will be resized to {args.resize}x{args.resize}px")
+        print(f"NOTE: Images will be letterboxed to {args.resize}x{args.resize}px")
     if args.output_archive:
         print("NOTE: Will create prepared_dataset.tar.gz after preparation")
     
@@ -574,7 +597,8 @@ def main():
         train_split=0.7,
         val_split=0.15,
         test_split=0.15,
-        sample_fraction=args.sample
+        sample_fraction=args.sample,
+        seed=args.seed,
     )
     
     # Detection dataset (with composite images)

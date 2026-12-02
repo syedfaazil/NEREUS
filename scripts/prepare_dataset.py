@@ -303,24 +303,24 @@ class DatasetPreparer:
         print(f"  Test: {stats['test']} images")
         print(f"  Location: {self.classification_dir}")
     
+    def _resolve_yolo_class_id(self, class_name: str, class_id: int, binary_yolo: bool) -> int:
+        """Map class to 0=artifact, 1=plankton when binary_yolo=True, else return original ID."""
+        if not binary_yolo:
+            return class_id
+        higher = getattr(self, "hierarchy", {}).get(class_name, "plankton")
+        return 0 if higher == "artifact" else 1
+
     def prepare_detection_dataset(self,
                                   train_split: float = 0.7,
                                   val_split: float = 0.15,
                                   test_split: float = 0.15,
                                   create_composite: bool = True,
                                   images_per_composite: int = 5,
-                                  sample_fraction: float = 1.0):
+                                  sample_fraction: float = 1.0,
+                                  binary_yolo: bool = False):
         """
         Prepare dataset for YOLO detection training
         Creates composite images with multiple specimens
-        
-        Args:
-            train_split: Proportion for training
-            val_split: Proportion for validation
-            test_split: Proportion for testing
-            create_composite: Whether to create composite images
-            images_per_composite: Number of specimens per composite
-            sample_fraction: Fraction of dataset to use
         """
         print("\nPreparing detection dataset...")
         
@@ -331,15 +331,15 @@ class DatasetPreparer:
         
         if create_composite:
             self._create_composite_images(train_split, val_split, test_split, 
-                                         images_per_composite, sample_fraction)
+                                         images_per_composite, sample_fraction, binary_yolo=binary_yolo)
         else:
-            self._create_single_object_dataset(train_split, val_split, test_split, sample_fraction)
+            self._create_single_object_dataset(train_split, val_split, test_split, sample_fraction, binary_yolo=binary_yolo)
         
         # Create data.yaml for YOLO
-        self._create_yolo_yaml()
+        self._create_yolo_yaml(binary_yolo=binary_yolo)
     
     def _create_composite_images(self, train_split, val_split, test_split, 
-                                images_per_composite, sample_fraction=1.0):
+                                images_per_composite, sample_fraction=1.0, binary_yolo: bool = False):
         """Create composite images with multiple specimens"""
         print("Creating composite images...")
         
@@ -353,8 +353,9 @@ class DatasetPreparer:
                     np.random.shuffle(images)
                     images = images[:int(len(images) * sample_fraction)]
                 
+                mapped_id = self._resolve_yolo_class_id(class_name, class_id, binary_yolo)
                 for img_path in images:
-                    all_images.append((img_path, class_id))
+                    all_images.append((img_path, mapped_id))
         
         np.random.shuffle(all_images)
         
@@ -451,7 +452,7 @@ class DatasetPreparer:
             
         return canvas, annotations
     
-    def _create_single_object_dataset(self, train_split, val_split, test_split, sample_fraction=1.0):
+    def _create_single_object_dataset(self, train_split, val_split, test_split, sample_fraction=1.0, binary_yolo: bool = False):
         """Create dataset with single objects (simpler approach)"""
         print("Creating single-object detection dataset...")
         
@@ -483,6 +484,7 @@ class DatasetPreparer:
                 'test': images[n_train + n_val:]
             }
             
+            mapped_id = self._resolve_yolo_class_id(class_name, class_id, binary_yolo)
             for split_name, split_images in splits.items():
                 for img_path in split_images:
                     # Copy image
@@ -493,23 +495,25 @@ class DatasetPreparer:
                     label_path = self.yolo_dir / split_name / 'labels' / f"{img_path.stem}.txt"
                     with open(label_path, 'w') as f:
                         # Center of image, full size
-                        f.write(f"{class_id} 0.5 0.5 0.9 0.9\n")
+                        f.write(f"{mapped_id} 0.5 0.5 0.9 0.9\n")
                         
-    def _create_yolo_yaml(self):
+    def _create_yolo_yaml(self, binary_yolo: bool = False):
         """Create data.yaml for YOLO training"""
         import yaml
         
         yaml_path = self.yolo_dir / 'data.yaml'
         
-        # Sort classes by ID to ensure correct mapping
-        sorted_classes = [self.id_to_class[i] for i in range(len(self.id_to_class))]
+        if binary_yolo:
+            sorted_classes = ['artifact', 'plankton']
+        else:
+            sorted_classes = [self.id_to_class[i] for i in range(len(self.id_to_class))]
         
         data = {
             'path': str(self.yolo_dir),
             'train': 'train/images',
             'val': 'val/images',
             'test': 'test/images',
-            'nc': len(self.class_to_id),
+            'nc': len(sorted_classes),
             'names': sorted_classes
         }
         
@@ -555,6 +559,8 @@ def main():
                         help='Directory to extract and prepare datasets (use for fast scratch disk on HPC)')
     parser.add_argument('--seed', type=int, default=42,
                         help='Random seed for reproducible train/val/test splitting')
+    parser.add_argument('--binary-yolo', action='store_true',
+                        help='Emit 2-class YOLO labels (0=artifact, 1=plankton) to bypass Stage 3')
     args = parser.parse_args()
     
     print("=" * 50)
@@ -608,7 +614,8 @@ def main():
         test_split=0.15,
         create_composite=True,
         images_per_composite=5,
-        sample_fraction=args.sample
+        sample_fraction=args.sample,
+        binary_yolo=args.binary_yolo,
     )
     
     print("\n" + "=" * 50)

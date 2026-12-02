@@ -190,6 +190,9 @@ def run_inference(
     num_threads: int = 4,
     yolo_backend: str = "auto",
     classifier_backend: str = "auto",
+    precision: str = "fp32",
+    use_lcn: bool = True,
+    yolo_imgsz: int = 416,
     save_annotated: bool = True,
     draw_artifacts: bool = False,
 ) -> Dict[str, Any]:
@@ -204,6 +207,9 @@ def run_inference(
         num_threads=num_threads,
         yolo_backend=yolo_backend,
         classifier_backend=classifier_backend,
+        precision=precision,
+        use_lcn=use_lcn,
+        yolo_imgsz=yolo_imgsz,
     )
 
     frames_iter: List[tuple] = []
@@ -340,6 +346,9 @@ def main():
     parser.add_argument("--threads", type=int, default=4, help="CPU thread count")
     parser.add_argument("--yolo-backend", choices=["auto", "onnx", "ncnn"], default="auto")
     parser.add_argument("--classifier-backend", choices=["auto", "onnx", "ncnn"], default="auto")
+    parser.add_argument("--precision", choices=["fp32", "fp16", "int8"], default="fp32")
+    parser.add_argument("--no-lcn", action="store_true", help="Ablation: skip Stage 4 LCN")
+    parser.add_argument("--yolo-imgsz", type=int, default=416, help="YOLO input size (320 or 416)")
     parser.add_argument("--no-save-images", action="store_true", help="Skip saving annotated images")
     parser.add_argument("--draw-artifacts", action="store_true", help="Also draw filtered artifact boxes")
     args = parser.parse_args()
@@ -358,6 +367,9 @@ def main():
         num_threads=args.threads,
         yolo_backend=args.yolo_backend,
         classifier_backend=args.classifier_backend,
+        precision=args.precision,
+        use_lcn=not args.no_lcn,
+        yolo_imgsz=args.yolo_imgsz,
         save_annotated=not args.no_save_images,
         draw_artifacts=args.draw_artifacts,
     )

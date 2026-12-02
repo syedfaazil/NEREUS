@@ -115,11 +115,29 @@ def shutil_which(cmd: str) -> Optional[str]:
 # ONNX Inference Pipeline (Full Cascade)
 # -----------------------------------------------------------------------------
 
-def _load_ncnn_net(model_dir: Path, num_threads: int) -> Tuple[Any, str, str]:
+def _resolve_ncnn_dir(models_dir: Path, base_name: str, precision: str) -> Path:
+    """Resolve precision-specific NCNN directory (fp32, fp16, or int8)."""
+    if precision == "fp16":
+        fp16_dir = models_dir / f"{base_name}_fp16"
+        if (fp16_dir / "model.ncnn.param").exists():
+            return fp16_dir
+    elif precision == "int8":
+        int8_dir = models_dir / f"{base_name}_int8"
+        if (int8_dir / "model.ncnn.param").exists():
+            return int8_dir
+        raise FileNotFoundError(f"INT8 NCNN model directory not found: {int8_dir}")
+    return models_dir / base_name
+
+
+def _load_ncnn_net(model_dir: Path, num_threads: int, precision: str = "fp32") -> Tuple[Any, str, str]:
     """Load an NCNN param+bin pair configured for multi-threaded CPU execution."""
     net = ncnn.Net()
     net.opt.num_threads = num_threads
     net.opt.use_vulkan_compute = False
+    use_fp16 = precision == "fp16"
+    net.opt.use_fp16_packed = use_fp16
+    net.opt.use_fp16_storage = use_fp16
+    net.opt.use_fp16_arithmetic = use_fp16
     net.load_param(str(model_dir / "model.ncnn.param"))
     net.load_model(str(model_dir / "model.ncnn.bin"))
     return net, net.input_names()[0], net.output_names()[0]
@@ -134,9 +152,17 @@ class ONNXPipeline:
         num_threads: int = 4,
         yolo_backend: str = "auto",
         classifier_backend: str = "auto",
+        precision: str = "fp32",
+        use_lcn: bool = True,
+        yolo_imgsz: int = 416,
     ):
         self.models_dir = Path(models_dir)
         self.num_threads = num_threads
+        if precision not in ("fp32", "fp16", "int8"):
+            raise ValueError(f"Unsupported precision: {precision}")
+        self.precision = precision
+        self.use_lcn = use_lcn
+        self.yolo_imgsz = int(yolo_imgsz)
 
         # Configure ONNX session options for ARM Cortex-A76
         self.session_opts = ort.SessionOptions()
@@ -144,7 +170,7 @@ class ONNXPipeline:
         self.session_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         self.session_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 
-        yolo_ncnn_dir = self.models_dir / "yolo26n_ncnn"
+        yolo_ncnn_dir = _resolve_ncnn_dir(self.models_dir, "yolo26n_ncnn", precision)
         has_yolo_ncnn = (
             ncnn is not None
             and (yolo_ncnn_dir / "model.ncnn.param").exists()
@@ -157,15 +183,18 @@ class ONNXPipeline:
         else:
             raise ValueError(f"Unsupported yolo_backend: {yolo_backend}")
 
-        bf_ncnn_dir = self.models_dir / "binary_filter_ncnn"
-        cls_ncnn_dir = self.models_dir / "mobilenet_ncnn"
+        bf_ncnn_dir = _resolve_ncnn_dir(self.models_dir, "binary_filter_ncnn", precision)
+        cls_ncnn_dir = _resolve_ncnn_dir(self.models_dir, "mobilenet_ncnn", precision)
+        cls_pre_cfg = cls_ncnn_dir / "preprocessor_config.json"
+        if not cls_pre_cfg.exists():
+            cls_pre_cfg = self.models_dir / "mobilenet_ncnn" / "preprocessor_config.json"
         has_cls_ncnn = (
             ncnn is not None
             and (bf_ncnn_dir / "model.ncnn.param").exists()
             and (bf_ncnn_dir / "model.ncnn.bin").exists()
             and (cls_ncnn_dir / "model.ncnn.param").exists()
             and (cls_ncnn_dir / "model.ncnn.bin").exists()
-            and (cls_ncnn_dir / "preprocessor_config.json").exists()
+            and cls_pre_cfg.exists()
         )
         if classifier_backend == "auto":
             self.classifier_backend = "ncnn" if has_cls_ncnn else "onnx"
@@ -178,7 +207,7 @@ class ONNXPipeline:
         if self.yolo_backend == "ncnn":
             if not has_yolo_ncnn:
                 raise FileNotFoundError(f"NCNN runtime or model missing in {yolo_ncnn_dir}")
-            self.yolo_net, self.yolo_ncnn_in, self.yolo_ncnn_out = _load_ncnn_net(yolo_ncnn_dir, num_threads)
+            self.yolo_net, self.yolo_ncnn_in, self.yolo_ncnn_out = _load_ncnn_net(yolo_ncnn_dir, num_threads, precision)
             self.yolo_sess = None
             self.yolo_input_name = None
         else:
@@ -192,9 +221,9 @@ class ONNXPipeline:
         if self.classifier_backend == "ncnn":
             if not has_cls_ncnn:
                 raise FileNotFoundError(f"NCNN runtime or classifier models missing in {self.models_dir}")
-            self.binary_net, self.bf_ncnn_in, self.bf_ncnn_out = _load_ncnn_net(bf_ncnn_dir, num_threads)
-            self.cls_net, self.cls_ncnn_in, self.cls_ncnn_out = _load_ncnn_net(cls_ncnn_dir, num_threads)
-            pre_cfg = json.loads((cls_ncnn_dir / "preprocessor_config.json").read_text())
+            self.binary_net, self.bf_ncnn_in, self.bf_ncnn_out = _load_ncnn_net(bf_ncnn_dir, num_threads, precision)
+            self.cls_net, self.cls_ncnn_in, self.cls_ncnn_out = _load_ncnn_net(cls_ncnn_dir, num_threads, precision)
+            pre_cfg = json.loads(cls_pre_cfg.read_text())
             self._lcn_gamma = float(pre_cfg.get("gamma", 1.0))
             self._lcn_clip = float(pre_cfg.get("clip_limit", 0.03))
             self._lcn_kernel = int(pre_cfg.get("lcn_kernel", 27))
@@ -357,13 +386,14 @@ class ONNXPipeline:
 
         # ── Stage 1: Preprocess & Letterbox ──────────────────────────────────
         t0 = time.perf_counter_ns()
-        lb_img, ratio, pad = self.letterbox(frame, new_shape=(416, 416))
+        lb_img, ratio, pad = self.letterbox(frame, new_shape=(self.yolo_imgsz, self.yolo_imgsz))
         yolo_input = cv2.dnn.blobFromImage(lb_img, scalefactor=1.0 / 255.0, swapRB=True, crop=False)
         timings["stage1_preprocess_ms"] = (time.perf_counter_ns() - t0) / 1e6
 
         # ── Stage 2: YOLO Detection ──────────────────────────────────────────
         t1 = time.perf_counter_ns()
         yolo_raw = self.run_yolo_raw(yolo_input)
+        num_yolo_classes = int(yolo_raw.shape[1]) - 4 if yolo_raw.ndim >= 2 else 0
         detections = self.postprocess_yolo(yolo_raw, frame.shape[:2], ratio, pad, conf_thresh, iou_thresh)
         timings["stage2_yolo_ms"] = (time.perf_counter_ns() - t1) / 1e6
 
@@ -404,38 +434,41 @@ class ONNXPipeline:
                 "total_latency_ms": round(total_ms, 2),
             }
 
-        if self.classifier_backend == "ncnn":
-            bf_logits_list = []
-            for crop in crops:
-                mat_bf = ncnn.Mat.from_pixels_resize(
-                    np.ascontiguousarray(crop),
-                    ncnn.Mat.PixelType.PIXEL_BGR2RGB,
-                    crop.shape[1],
-                    crop.shape[0],
-                    128,
-                    128,
-                )
-                mat_bf.substract_mean_normalize(self._ncnn_bf_mean, self._ncnn_bf_norm)
-                with self.binary_net.create_extractor() as ex:
-                    ex.input(self.bf_ncnn_in, mat_bf)
-                    _, mat_out = ex.extract(self.bf_ncnn_out)
-                    bf_logits_list.append(np.array(mat_out))
-            bf_logits = np.stack(bf_logits_list)
+        if num_yolo_classes == 2:
+            # 2-class YOLO (0=artifact, 1=plankton) replaces Stage 3 Binary Filter
+            is_plankton = np.array([detections[i].get("class_id", 1) == 1 for i in valid_indices], dtype=bool)
+            timings["stage3_binary_filter_ms"] = 0.0
         else:
-            # Batch prepare for binary filter (128x128, ImageNet normalized)
-            bf_batch = np.empty((len(crops), 3, 128, 128), dtype=np.float32)
-            for idx, crop in enumerate(crops):
-                resized = cv2.resize(crop, (128, 128))[:, :, ::-1]  # BGR -> RGB
-                bf_batch[idx] = resized.transpose(2, 0, 1) / 255.0
+            if self.classifier_backend == "ncnn":
+                bf_logits_list = []
+                for crop in crops:
+                    mat_bf = ncnn.Mat.from_pixels_resize(
+                        np.ascontiguousarray(crop),
+                        ncnn.Mat.PixelType.PIXEL_BGR2RGB,
+                        crop.shape[1],
+                        crop.shape[0],
+                        128,
+                        128,
+                    )
+                    mat_bf.substract_mean_normalize(self._ncnn_bf_mean, self._ncnn_bf_norm)
+                    with self.binary_net.create_extractor() as ex:
+                        ex.input(self.bf_ncnn_in, mat_bf)
+                        _, mat_out = ex.extract(self.bf_ncnn_out)
+                        bf_logits_list.append(np.array(mat_out))
+                bf_logits = np.stack(bf_logits_list)
+            else:
+                bf_batch = np.empty((len(crops), 3, 128, 128), dtype=np.float32)
+                for idx, crop in enumerate(crops):
+                    resized = cv2.resize(crop, (128, 128))[:, :, ::-1]  # BGR -> RGB
+                    bf_batch[idx] = resized.transpose(2, 0, 1) / 255.0
 
-            bf_batch = (bf_batch - self.mean) / self.std
-            bf_logits = self.binary_sess.run(None, {self.binary_input_name: bf_batch})[0]
+                bf_batch = (bf_batch - self.mean) / self.std
+                bf_logits = self.binary_sess.run(None, {self.binary_input_name: bf_batch})[0]
 
-        # Softmax on axis 1
-        exp_logits = np.exp(bf_logits - np.max(bf_logits, axis=1, keepdims=True))
-        bf_probs = exp_logits / np.sum(exp_logits, axis=1, keepdims=True)
-        is_plankton = bf_probs[:, 1] > stage2_threshold
-        timings["stage3_binary_filter_ms"] = (time.perf_counter_ns() - t2) / 1e6
+            exp_logits = np.exp(bf_logits - np.max(bf_logits, axis=1, keepdims=True))
+            bf_probs = exp_logits / np.sum(exp_logits, axis=1, keepdims=True)
+            is_plankton = bf_probs[:, 1] > stage2_threshold
+            timings["stage3_binary_filter_ms"] = (time.perf_counter_ns() - t2) / 1e6
 
         # ── Stage 4: MobileNet Classifier on Biological Organisms ────────────
         t3 = time.perf_counter_ns()
@@ -447,7 +480,16 @@ class ONNXPipeline:
         if bio_indices:
             if self.classifier_backend == "ncnn":
                 for orig_idx in bio_indices:
-                    chw_pre = self._preprocess_lcn_hwc(crops[orig_idx])
+                    if self.use_lcn:
+                        chw_pre = self._preprocess_lcn_hwc(crops[orig_idx])
+                    else:
+                        lb_crop, _, _ = self.letterbox(
+                            crops[orig_idx],
+                            new_shape=(self._cls_side, self._cls_side),
+                            color=(255, 255, 255),
+                        )
+                        chw_raw = cv2.dnn.blobFromImage(lb_crop, scalefactor=1.0 / 255.0, swapRB=True, crop=False)[0]
+                        chw_pre = np.ascontiguousarray((chw_raw - self.mean) / self.std, dtype=np.float32)
                     logits = np.array(
                         self._run_ncnn_single(self.cls_net, self.cls_ncnn_in, self.cls_ncnn_out, chw_pre),
                         dtype=np.float32,
@@ -694,6 +736,12 @@ def main():
                         help="YOLO backend: auto (prefers ncnn), onnx, or ncnn")
     parser.add_argument("--classifier-backend", type=str, choices=["auto", "onnx", "ncnn"], default="auto",
                         help="Stage 3 & 4 backend: auto (prefers ncnn), onnx, or ncnn")
+    parser.add_argument("--precision", type=str, choices=["fp32", "fp16", "int8"], default="fp32",
+                        help="NCNN precision mode: fp32, fp16, or int8")
+    parser.add_argument("--no-lcn", action="store_true",
+                        help="Ablation: skip Stage 4 LCN and use raw letterbox + ImageNet norm")
+    parser.add_argument("--yolo-imgsz", type=int, default=416,
+                        help="YOLO input size (e.g. 320 or 416)")
     parser.add_argument("--out-report", type=str, default="benchmark_report.json", help="Path to save JSON report")
     args = parser.parse_args()
 
@@ -703,6 +751,9 @@ def main():
         num_threads=args.threads,
         yolo_backend=args.yolo_backend,
         classifier_backend=args.classifier_backend,
+        precision=args.precision,
+        use_lcn=not args.no_lcn,
+        yolo_imgsz=args.yolo_imgsz,
     )
 
     # Resolve test images
@@ -744,6 +795,9 @@ def main():
             "models_dir": args.models_dir,
             "yolo_backend": pipeline.yolo_backend,
             "classifier_backend": pipeline.classifier_backend,
+            "precision": pipeline.precision,
+            "use_lcn": pipeline.use_lcn,
+            "yolo_imgsz": pipeline.yolo_imgsz,
             "num_test_images": len(images),
         },
         "system_telemetry": final_telemetry,

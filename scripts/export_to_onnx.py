@@ -202,8 +202,13 @@ def _convert_1d_conv_to_innerproduct(param_path: Path) -> None:
     param_path.write_text("\n".join(updated) + "\n")
 
 
-def _export_torch_to_ncnn(model: torch.nn.Module, dummy_input: torch.Tensor, output_dir: str) -> Path:
-    """Trace a PyTorch module via PNNX and emit unquantized FP32 NCNN param + bin."""
+def _export_torch_to_ncnn(
+    model: torch.nn.Module,
+    dummy_input: torch.Tensor,
+    output_dir: str,
+    fp16: bool = False,
+) -> Path:
+    """Trace a PyTorch module via PNNX and emit NCNN param + bin (FP32 or FP16)."""
     import pnnx
 
     out_p = Path(output_dir)
@@ -217,15 +222,67 @@ def _export_torch_to_ncnn(model: torch.nn.Module, dummy_input: torch.Tensor, out
             dummy_input,
             ncnnparam=str(param_file),
             ncnnbin=str(out_p / "model.ncnn.bin"),
-            fp16=False,
+            fp16=fp16,
         )
     _convert_1d_conv_to_innerproduct(param_file)
     return out_p
 
 
-def export_binary_filter_ncnn(weights_path: str, output_dir: str, input_size: int = 128) -> str:
-    """Export TwoStageBinaryFilter to unquantized FP32 NCNN."""
-    print(f"\n[Binary Filter-NCNN] Loading weights: {weights_path}")
+def _quantize_ncnn_int8(fp32_dir: Path, int8_dir: Path, calib_images_dir: Path, size: int) -> bool:
+    """Run ncnn2table + ncnn2int8 if NCNN quantization tools are available on PATH."""
+    import subprocess
+    ncnn2table = shutil.which("ncnn2table")
+    ncnn2int8 = shutil.which("ncnn2int8")
+    if not ncnn2table or not ncnn2int8:
+        print(f"[INT8] ncnn2table/ncnn2int8 not found on PATH; skipping INT8 for {fp32_dir.name}.")
+        return False
+
+    int8_dir.mkdir(parents=True, exist_ok=True)
+    imgs = sorted(list(calib_images_dir.glob("*.jpg")) + list(calib_images_dir.glob("*.png")))
+    if not imgs:
+        print(f"[INT8] No calibration images found in {calib_images_dir}; skipping INT8.")
+        return False
+
+    list_file = int8_dir / "calib_list.txt"
+    list_file.write_text("\n".join(str(p.resolve()) for p in imgs) + "\n")
+    table_file = int8_dir / "calib.table"
+
+    subprocess.run(
+        [
+            ncnn2table,
+            str(fp32_dir / "model.ncnn.param"),
+            str(fp32_dir / "model.ncnn.bin"),
+            str(list_file),
+            str(table_file),
+            f"shape=[{size},{size},3]",
+            "method=kl",
+            "thread=4",
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            ncnn2int8,
+            str(fp32_dir / "model.ncnn.param"),
+            str(fp32_dir / "model.ncnn.bin"),
+            str(int8_dir / "model.ncnn.param"),
+            str(int8_dir / "model.ncnn.bin"),
+            str(table_file),
+        ],
+        check=True,
+    )
+    print(f"[INT8] Exported quantized NCNN model: {int8_dir}")
+    return True
+
+
+def export_binary_filter_ncnn(
+    weights_path: str,
+    output_dir: str,
+    input_size: int = 128,
+    fp16: bool = False,
+) -> str:
+    """Export TwoStageBinaryFilter to NCNN (FP32 or FP16)."""
+    print(f"\n[Binary Filter-NCNN] Loading weights: {weights_path} (fp16={fp16})")
     weights_p = Path(weights_path)
     if not weights_p.exists():
         raise FileNotFoundError(f"Binary filter weights not found: {weights_path}")
@@ -235,7 +292,7 @@ def export_binary_filter_ncnn(weights_path: str, output_dir: str, input_size: in
     model.eval()
 
     dummy_input = torch.randn(1, 3, input_size, input_size, dtype=torch.float32)
-    out_p = _export_torch_to_ncnn(model, dummy_input, output_dir)
+    out_p = _export_torch_to_ncnn(model, dummy_input, output_dir, fp16=fp16)
     print(f"[Binary Filter-NCNN] Successfully exported: {out_p}")
     return str(out_p)
 
@@ -245,9 +302,10 @@ def export_mobilenet_ncnn(
     output_dir: str,
     num_classes: int = 120,
     input_size: int = 224,
+    fp16: bool = False,
 ) -> str:
-    """Export MobileNetV4 backbone to FP32 NCNN and save ZooScanPreprocessor parameters."""
-    print(f"\n[MobileNet-NCNN] Loading weights: {weights_path}")
+    """Export MobileNetV4 backbone to NCNN (FP32 or FP16) and save ZooScanPreprocessor config."""
+    print(f"\n[MobileNet-NCNN] Loading weights: {weights_path} (fp16={fp16})")
     weights_p = Path(weights_path)
     if not weights_p.exists():
         raise FileNotFoundError(f"MobileNet weights not found: {weights_path}")
@@ -263,9 +321,8 @@ def export_mobilenet_ncnn(
     backbone.eval()
 
     dummy_input = torch.zeros(1, 3, input_size, input_size, dtype=torch.float32)
-    out_p = _export_torch_to_ncnn(backbone, dummy_input, output_dir)
+    out_p = _export_torch_to_ncnn(backbone, dummy_input, output_dir, fp16=fp16)
 
-    # Save learned preprocessor parameters so Stage 4 OpenCV LCN matches PyTorch exactly
     pre = classifier.preprocessor
     pre_cfg = {
         "gamma": float(pre.log_gamma.exp().clamp(0.5, 2.0).item()) if pre is not None else 1.0,
@@ -279,15 +336,20 @@ def export_mobilenet_ncnn(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Export zooplankton PyTorch models to unquantized FP32 ONNX / NCNN")
+    parser = argparse.ArgumentParser(description="Export zooplankton PyTorch models to ONNX / NCNN (FP32, FP16, INT8)")
     parser.add_argument("--all", action="store_true", help="Export all ONNX and NCNN models")
-    parser.add_argument("--ncnn-all", action="store_true", help="Export all 3 models to FP32 NCNN")
+    parser.add_argument("--ncnn-all", action="store_true", help="Export all 3 models to NCNN")
     parser.add_argument("--yolo", action="store_true", help="Export YOLO detector to ONNX")
-    parser.add_argument("--yolo-ncnn", action="store_true", help="Export YOLO detector to NCNN (FP32)")
+    parser.add_argument("--yolo-ncnn", action="store_true", help="Export YOLO detector to NCNN")
     parser.add_argument("--binary", action="store_true", help="Export Binary Filter to ONNX")
-    parser.add_argument("--binary-ncnn", action="store_true", help="Export Binary Filter to NCNN (FP32)")
+    parser.add_argument("--binary-ncnn", action="store_true", help="Export Binary Filter to NCNN")
     parser.add_argument("--classifier", action="store_true", help="Export MobileNet Classifier to ONNX")
-    parser.add_argument("--classifier-ncnn", action="store_true", help="Export MobileNet Classifier to NCNN (FP32)")
+    parser.add_argument("--classifier-ncnn", action="store_true", help="Export MobileNet Classifier to NCNN")
+    parser.add_argument("--precision", choices=["fp32", "fp16", "int8", "all"], default="fp32",
+                        help="NCNN export precision (fp32, fp16, int8, or all)")
+    parser.add_argument("--yolo-imgsz", type=int, default=416, help="YOLO export input resolution (e.g. 320 or 416)")
+    parser.add_argument("--calib-dir", type=str, default="deployment_rpi5/test_images",
+                        help="Calibration image directory for INT8 NCNN quantization")
     parser.add_argument("--yolo-weights", type=str, default="yolo26n.pt", help="Path to YOLO weights (.pt)")
     parser.add_argument("--binary-weights", type=str, default="models/binary_filter_best.pt", help="Path to binary filter weights")
     parser.add_argument("--classifier-weights", type=str, default="models/mobilenetv3_classifier_best.pt", help="Path to classifier weights")
@@ -300,29 +362,46 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
     ncnn_root = out_dir.parent / "ncnn"
 
-    # Prefer runs/ best.pt if exists for YOLO
     yolo_weights = args.yolo_weights
     yolo_best_run = Path("runs/detect/runs/detect/zooplankton_yolo26n/weights/best.pt")
     if yolo_best_run.exists() and args.yolo_weights == "yolo26n.pt":
         yolo_weights = str(yolo_best_run)
 
+    precisions = ["fp32", "fp16", "int8"] if args.precision == "all" else [args.precision]
+
     if args.all or args.yolo:
-        export_yolo(yolo_weights, str(out_dir / "yolo26n_detector.onnx"))
+        export_yolo(yolo_weights, str(out_dir / "yolo26n_detector.onnx"), imgsz=args.yolo_imgsz)
 
     if args.all or args.ncnn_all or args.yolo_ncnn:
-        export_yolo_ncnn(yolo_weights, str(ncnn_root / "yolo26n_detector"))
+        yolo_fp32_dir = ncnn_root / "yolo26n_detector"
+        if "fp32" in precisions or "int8" in precisions:
+            export_yolo_ncnn(yolo_weights, str(yolo_fp32_dir), imgsz=args.yolo_imgsz)
+        if "int8" in precisions:
+            _quantize_ncnn_int8(yolo_fp32_dir, ncnn_root / "yolo26n_detector_int8", Path(args.calib_dir), args.yolo_imgsz)
 
     if args.all or args.binary:
         export_binary_filter(args.binary_weights, str(out_dir / "binary_filter.onnx"))
 
     if args.all or args.ncnn_all or args.binary_ncnn:
-        export_binary_filter_ncnn(args.binary_weights, str(ncnn_root / "binary_filter"))
+        bf_fp32_dir = ncnn_root / "binary_filter"
+        if "fp32" in precisions or "int8" in precisions:
+            export_binary_filter_ncnn(args.binary_weights, str(bf_fp32_dir), fp16=False)
+        if "fp16" in precisions:
+            export_binary_filter_ncnn(args.binary_weights, str(ncnn_root / "binary_filter_fp16"), fp16=True)
+        if "int8" in precisions:
+            _quantize_ncnn_int8(bf_fp32_dir, ncnn_root / "binary_filter_int8", Path(args.calib_dir), 128)
 
     if args.all or args.classifier:
         export_mobilenet(args.classifier_weights, str(out_dir / "mobilenet_classifier.onnx"), num_classes=args.num_classes)
 
     if args.all or args.ncnn_all or args.classifier_ncnn:
-        export_mobilenet_ncnn(args.classifier_weights, str(ncnn_root / "mobilenet_classifier"), num_classes=args.num_classes)
+        cls_fp32_dir = ncnn_root / "mobilenet_classifier"
+        if "fp32" in precisions or "int8" in precisions:
+            export_mobilenet_ncnn(args.classifier_weights, str(cls_fp32_dir), num_classes=args.num_classes, fp16=False)
+        if "fp16" in precisions:
+            export_mobilenet_ncnn(args.classifier_weights, str(ncnn_root / "mobilenet_classifier_fp16"), num_classes=args.num_classes, fp16=True)
+        if "int8" in precisions:
+            _quantize_ncnn_int8(cls_fp32_dir, ncnn_root / "mobilenet_classifier_int8", Path(args.calib_dir), 224)
 
     print(f"\nAll requested exports complete! Saved to: {out_dir} & {ncnn_root}")
 

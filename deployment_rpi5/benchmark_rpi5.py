@@ -343,7 +343,14 @@ class ONNXPipeline:
 
     # ── Full Frame Execution ─────────────────────────────────────────────────
 
-    def process_frame(self, frame: np.ndarray, conf_thresh: float = 0.25, iou_thresh: float = 0.45) -> Dict[str, Any]:
+    def process_frame(
+        self,
+        frame: np.ndarray,
+        conf_thresh: float = 0.25,
+        iou_thresh: float = 0.45,
+        stage2_threshold: float = 0.5,
+        temperature: float = 1.0,
+    ) -> Dict[str, Any]:
         """Execute all pipeline stages and return precise timing breakdown."""
         timings = {}
         t_start = time.perf_counter_ns()
@@ -427,7 +434,7 @@ class ONNXPipeline:
         # Softmax on axis 1
         exp_logits = np.exp(bf_logits - np.max(bf_logits, axis=1, keepdims=True))
         bf_probs = exp_logits / np.sum(exp_logits, axis=1, keepdims=True)
-        is_plankton = bf_probs[:, 1] > 0.5
+        is_plankton = bf_probs[:, 1] > stage2_threshold
         timings["stage3_binary_filter_ms"] = (time.perf_counter_ns() - t2) / 1e6
 
         # ── Stage 4: MobileNet Classifier on Biological Organisms ────────────
@@ -435,25 +442,38 @@ class ONNXPipeline:
         bio_indices = [i for i, plank in enumerate(is_plankton) if plank]
 
         class_predictions = {}
+        class_confidences = {}
+        safe_temp = max(float(temperature), 1e-3)
         if bio_indices:
             if self.classifier_backend == "ncnn":
                 for orig_idx in bio_indices:
                     chw_pre = self._preprocess_lcn_hwc(crops[orig_idx])
-                    logits = self._run_ncnn_single(self.cls_net, self.cls_ncnn_in, self.cls_ncnn_out, chw_pre)
-                    class_predictions[orig_idx] = int(np.argmax(logits))
+                    logits = np.array(
+                        self._run_ncnn_single(self.cls_net, self.cls_ncnn_in, self.cls_ncnn_out, chw_pre),
+                        dtype=np.float32,
+                    ).reshape(-1)
+                    scaled = logits / safe_temp
+                    exp_s = np.exp(scaled - np.max(scaled))
+                    probs = exp_s / np.sum(exp_s)
+                    class_predictions[orig_idx] = int(np.argmax(probs))
+                    class_confidences[orig_idx] = float(np.max(probs))
             else:
                 cls_batch = np.empty((len(bio_indices), 3, 224, 224), dtype=np.float32)
                 for batch_pos, orig_idx in enumerate(bio_indices):
                     crop = crops[orig_idx]
                     resized = cv2.resize(crop, (224, 224))[:, :, ::-1]  # BGR -> RGB
-                    # Preprocessor is fused into the ONNX graph: expects raw [0, 1] floats
                     cls_batch[batch_pos] = resized.transpose(2, 0, 1) / 255.0
 
                 cls_logits = self.cls_sess.run(None, {self.cls_input_name: cls_batch})[0]
-                cls_preds = np.argmax(cls_logits, axis=1)
+                scaled = cls_logits / safe_temp
+                exp_s = np.exp(scaled - np.max(scaled, axis=1, keepdims=True))
+                cls_probs = exp_s / np.sum(exp_s, axis=1, keepdims=True)
+                cls_preds = np.argmax(cls_probs, axis=1)
+                cls_confs = np.max(cls_probs, axis=1)
 
                 for batch_pos, orig_idx in enumerate(bio_indices):
                     class_predictions[orig_idx] = int(cls_preds[batch_pos])
+                    class_confidences[orig_idx] = float(cls_confs[batch_pos])
 
         timings["stage4_classifier_ms"] = (time.perf_counter_ns() - t3) / 1e6
 
@@ -467,6 +487,7 @@ class ONNXPipeline:
                 "confidence": det["confidence"],
                 "is_plankton": is_bio,
                 "species_class": class_predictions.get(idx) if is_bio else None,
+                "species_confidence": class_confidences.get(idx) if is_bio else None,
             })
 
         total_ms = (time.perf_counter_ns() - t_start) / 1e6

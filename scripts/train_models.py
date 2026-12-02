@@ -388,10 +388,16 @@ def train_classifier(
     amp: bool = True,
     embed_preprocessing: bool = True,
     resume_from: str = None,
+    arch_name: str = None,
+    distill_teacher_path: str = None,
+    teacher_arch: str = 'swin_base_patch4_window7_224.ms_in22k_ft_in1k',
+    distill_alpha: float = 0.3,
+    distill_temp: float = 4.0,
 ):
-    """Train MobileNetV4 Main Classifier with Ticket 001 stability upgrades."""
+    """Train Stage 3 Classifier (MobileNetV4 student or Swin-Base teacher) with optional online distillation."""
+    is_teacher = arch_name is not None
     print("=" * 50)
-    print("Training MobileNet Main Classifier")
+    print(f"Training {'Transformer Teacher' if is_teacher else 'MobileNet Main Classifier'}")
     print("=" * 50)
 
     if device == 'cuda' and not torch.cuda.is_available():
@@ -426,12 +432,25 @@ def train_classifier(
         device=device,
         use_embeddings=True,
         embed_preprocessing=embed_preprocessing,
+        arch_name=arch_name,
     )
     info = classifier.get_model_info()
     print(f"\nModel: {info['model_type']} | Classes: {info['num_classes']} | Params: {info['total_parameters']:,}")
 
-    save_path = 'models/mobilenetv3_classifier_best.pt'
-    last_ckpt_path = 'models/classifier_last.pt'
+    teacher_obj = None
+    if not is_teacher and distill_teacher_path:
+        print(f"Loading frozen teacher ({teacher_arch}) from: {distill_teacher_path}")
+        teacher_obj = MobileNetClassifier(
+            model_path=distill_teacher_path,
+            num_classes=num_classes,
+            device=device,
+            use_embeddings=False,
+            embed_preprocessing=embed_preprocessing,
+            arch_name=teacher_arch,
+        )
+
+    save_path = 'models/teacher_swin_base_best.pt' if is_teacher else 'models/mobilenetv3_classifier_best.pt'
+    last_ckpt_path = 'models/teacher_last.pt' if is_teacher else 'models/classifier_last.pt'
     Path(save_path).parent.mkdir(parents=True, exist_ok=True)
 
     classifier.train(
@@ -448,10 +467,13 @@ def train_classifier(
         resume_from=resume_from,
         use_amp=amp,
         checkpoint_metric='macro_f1',
+        teacher=teacher_obj,
+        distill_alpha=distill_alpha,
+        distill_temp=distill_temp,
     )
 
     cal = {}
-    if classifier.last_val_logits is not None and classifier.last_val_labels is not None:
+    if not is_teacher and classifier.last_val_logits is not None and classifier.last_val_labels is not None:
         cal = calibrate_logits(classifier.last_val_logits, classifier.last_val_labels, class_counts=class_counts)
         print(f"Stage 3 Calibration: {cal}")
 
@@ -552,6 +574,14 @@ def main():
                        help='Epochs per Optuna trial')
     parser.add_argument('--hpo-storage', type=str, default='sqlite:///models/optuna_study.db',
                        help='Optuna SQLite storage URI for multi-session resume')
+    parser.add_argument('--teacher-arch', type=str, default=None,
+                       help='Train a Transformer teacher (e.g. swin_base_patch4_window7_224.ms_in22k_ft_in1k)')
+    parser.add_argument('--distill-teacher', type=str, default=None,
+                       help='Path to trained teacher checkpoint for online Knowledge Distillation')
+    parser.add_argument('--distill-alpha', type=float, default=0.3,
+                       help='Weight on hard class-balanced loss during distillation (1-alpha on KL)')
+    parser.add_argument('--distill-temp', type=float, default=4.0,
+                       help='Temperature for soft teacher-student KL-divergence')
     
     args = parser.parse_args()
     
@@ -644,7 +674,7 @@ def main():
             )
 
         stage2_thresh = 0.5
-        if args.mode in ['classifier', 'both']:
+        if args.mode in ['classifier', 'both'] and not args.teacher_arch:
             binary_filter, stage2_thresh = train_binary_filter(
                 data_dir=args.classification_dir,
                 epochs=10,
@@ -657,6 +687,9 @@ def main():
 
         cal_data = {}
         if args.mode in ['classifier', 'both']:
+            resume_ckpt = None
+            if args.resume:
+                resume_ckpt = 'models/teacher_last.pt' if args.teacher_arch else 'models/classifier_last.pt'
             classifier, cal_data = train_classifier(
                 data_dir=args.classification_dir,
                 num_classes=args.num_classes,
@@ -670,12 +703,17 @@ def main():
                 workers=args.workers,
                 amp=not args.no_amp,
                 embed_preprocessing=embed_preprocessing,
-                resume_from='models/classifier_last.pt' if args.resume else None,
+                resume_from=resume_ckpt,
+                arch_name=args.teacher_arch,
+                distill_teacher_path=args.distill_teacher,
+                distill_alpha=args.distill_alpha,
+                distill_temp=args.distill_temp,
             )
-            cal_data['stage2_threshold'] = stage2_thresh
-            Path('models').mkdir(parents=True, exist_ok=True)
-            Path('models/calibration.json').write_text(json.dumps(cal_data, indent=2))
-            print(f"Saved calibration metrics → models/calibration.json")
+            if not args.teacher_arch:
+                cal_data['stage2_threshold'] = stage2_thresh
+                Path('models').mkdir(parents=True, exist_ok=True)
+                Path('models/calibration.json').write_text(json.dumps(cal_data, indent=2))
+                print(f"Saved calibration metrics → models/calibration.json")
 
     # ── Post-training pruning ───────────────────────────────────────────────
     if classifier is not None and args.prune_ratio > 0.0:

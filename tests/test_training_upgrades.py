@@ -142,6 +142,56 @@ class TestTicket001TrainingUpgrades(unittest.TestCase):
         self.assertGreater(cal["temperature"], 0.0)
         self.assertGreaterEqual(cal["post_cal_macro_f1"], 0.0)
 
+    def test_online_knowledge_distillation_seam(self):
+        """Online distillation must train student from frozen teacher without saving teacher weights."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            teacher_path = tmp_dir / "teacher.pt"
+            student_path = tmp_dir / "student_best.pt"
+
+            x = torch.rand(8, 3, 224, 224)
+            y = torch.tensor([0, 1, 2, 0, 1, 2, 0, 1], dtype=torch.long)
+            loader = DataLoader(TensorDataset(x, y), batch_size=4, shuffle=True)
+
+            teacher = MobileNetClassifier(num_classes=3, input_size=224, device="cpu", embed_preprocessing=True)
+            teacher.train(
+                train_loader=loader,
+                val_loader=loader,
+                epochs=1,
+                head_warmup_epochs=0,
+                mixup_alpha=0.0,
+                save_path=str(teacher_path),
+                use_amp=False,
+            )
+            self.assertTrue(teacher_path.exists())
+
+            frozen_teacher = MobileNetClassifier(
+                model_path=str(teacher_path),
+                num_classes=3,
+                input_size=224,
+                device="cpu",
+                embed_preprocessing=True,
+            )
+            student = MobileNetClassifier(num_classes=3, input_size=224, device="cpu", embed_preprocessing=True)
+            metrics = student.train(
+                train_loader=loader,
+                val_loader=loader,
+                epochs=1,
+                head_warmup_epochs=0,
+                mixup_alpha=0.2,
+                save_path=str(student_path),
+                use_amp=False,
+                teacher=frozen_teacher,
+                distill_alpha=0.3,
+                distill_temp=4.0,
+            )
+            self.assertIn("macro_f1", metrics)
+            self.assertTrue(student_path.exists())
+            ckpt = torch.load(str(student_path), map_location="cpu", weights_only=False)
+            self.assertIn("model_state_dict", ckpt)
+            self.assertIn("preprocessor_state_dict", ckpt)
+            self.assertNotIn("teacher", ckpt)
+
 
 if __name__ == "__main__":
     unittest.main()

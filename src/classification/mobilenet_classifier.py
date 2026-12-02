@@ -316,6 +316,7 @@ class MobileNetClassifier:
         device: str = "cpu",
         use_embeddings: bool = True,
         embed_preprocessing: bool = True,
+        arch_name: Optional[str] = None,
     ):
         """
         Args:
@@ -328,12 +329,14 @@ class MobileNetClassifier:
             embed_preprocessing: Attach ZooScanPreprocessor to the model.
                                  When True, raw [0,1] images are accepted at
                                  inference time — no external CLAHE needed.
+            arch_name:           Optional timm model name (e.g. Swin-Base teacher).
         """
         self.num_classes = num_classes
         self.input_side = input_size       # scalar for resize
         self.device = device
         self.use_embeddings = use_embeddings
         self.embed_preprocessing = embed_preprocessing
+        self.arch_name = arch_name or 'mobilenetv4_conv_small.e2400_r224_in1k'
         self.model_type = "Unknown"
 
         # Build backbone
@@ -370,19 +373,22 @@ class MobileNetClassifier:
     # ── Construction helpers ────────────────────────────────────────────────
 
     def _build_model(self) -> nn.Module:
-        """Build MobileNetV4 (via timm) or fallback to MobileNetV3-Small."""
+        """Build timm backbone (MobileNetV4 default or custom teacher) or fallback to MobileNetV3-Small."""
         try:
             import timm
-            # Use MobileNetV4 for pure CPU optimization
             model = timm.create_model(
-                'mobilenetv4_conv_small.e2400_r224_in1k', 
-                pretrained=True, 
+                self.arch_name,
+                pretrained=True,
                 num_classes=self.num_classes
             )
-            self.model_type = "MobileNetV4-Conv-Small"
+            self.model_type = (
+                "MobileNetV4-Conv-Small"
+                if self.arch_name == 'mobilenetv4_conv_small.e2400_r224_in1k'
+                else self.arch_name
+            )
             return model
         except Exception as e:
-            print(f"timm / MobileNetV4 load failed ({e}), falling back to MobileNetV3-Small")
+            print(f"timm / {self.arch_name} load failed ({e}), falling back to MobileNetV3-Small")
             self.model_type = "MobileNetV3-Small"
             model = models.mobilenet_v3_small(weights="DEFAULT")
             model.classifier = nn.Sequential(
@@ -733,7 +739,7 @@ class MobileNetClassifier:
 
     def _set_backbone_trainable(self, trainable: bool) -> None:
         """Freeze or unfreeze backbone while keeping classifier head and preprocessor trainable."""
-        if "MobileNetV4" in self.model_type and hasattr(self.model, "get_classifier"):
+        if hasattr(self.model, "get_classifier"):
             head = self.model.get_classifier()
         elif hasattr(self.model, "classifier"):
             head = self.model.classifier
@@ -766,11 +772,23 @@ class MobileNetClassifier:
         resume_from: Optional[str] = None,
         use_amp: bool = True,
         checkpoint_metric: str = "macro_f1",
+        teacher: Optional["MobileNetClassifier"] = None,
+        distill_alpha: float = 0.3,
+        distill_temp: float = 4.0,
     ) -> Dict[str, float]:
         """
         Train the classifier with two-phase transfer learning, AdamW, cosine LR,
-        gradient clipping, EMA weights, Mixup, Macro-F1 checkpointing, and resume support.
+        gradient clipping, EMA weights, Mixup, Macro-F1 checkpointing, resume support,
+        and optional online Knowledge Distillation from a frozen teacher.
         """
+        if teacher is not None:
+            teacher.model.eval()
+            for p in teacher.model.parameters():
+                p.requires_grad = False
+            if teacher.preprocessor is not None:
+                teacher.preprocessor.eval()
+                for p in teacher.preprocessor.parameters():
+                    p.requires_grad = False
         params = list(self.model.parameters())
         if self.preprocessor is not None:
             params += list(self.preprocessor.parameters())
@@ -830,23 +848,38 @@ class MobileNetClassifier:
 
             for inputs, labels in train_loader:
                 inputs, labels = inputs.to(self.device), labels.to(self.device)
-                if self.preprocessor is not None:
-                    inputs = self.preprocessor(inputs)
+                raw_inputs = inputs
 
                 use_mixup = mixup_alpha > 0.0 and inputs.size(0) > 1
                 if use_mixup:
                     lam = float(np.random.beta(mixup_alpha, mixup_alpha))
                     perm = torch.randperm(inputs.size(0), device=self.device)
-                    inputs = lam * inputs + (1.0 - lam) * inputs[perm]
+                    raw_inputs = lam * raw_inputs + (1.0 - lam) * raw_inputs[perm]
                     targets_a, targets_b = labels, labels[perm]
+
+                student_inputs = self.preprocessor(raw_inputs) if self.preprocessor is not None else raw_inputs
 
                 optimizer.zero_grad()
                 with torch.cuda.amp.autocast(enabled=amp_enabled):
-                    outputs = self.model(inputs)
+                    outputs = self.model(student_inputs)
                     if use_mixup:
-                        loss = lam * criterion(outputs, targets_a) + (1.0 - lam) * criterion(outputs, targets_b)
+                        hard_loss = lam * criterion(outputs, targets_a) + (1.0 - lam) * criterion(outputs, targets_b)
                     else:
-                        loss = criterion(outputs, labels)
+                        hard_loss = criterion(outputs, labels)
+
+                    if teacher is not None:
+                        with torch.no_grad():
+                            t_in = teacher.preprocessor(raw_inputs) if teacher.preprocessor is not None else raw_inputs
+                            teacher_logits = teacher.model(t_in)
+                        t_temp = float(distill_temp)
+                        kd_loss = F.kl_div(
+                            F.log_softmax(outputs / t_temp, dim=1),
+                            F.softmax(teacher_logits / t_temp, dim=1),
+                            reduction="batchmean",
+                        ) * (t_temp * t_temp)
+                        loss = distill_alpha * hard_loss + (1.0 - distill_alpha) * kd_loss
+                    else:
+                        loss = hard_loss
 
                 scaler.scale(loss).backward()
                 if grad_clip > 0:

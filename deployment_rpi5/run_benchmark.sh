@@ -31,15 +31,21 @@ pip install -r requirements_rpi5.txt --prefer-binary --quiet
 
 # 3. Verify models exist
 MISSING_MODELS=0
-for MODEL in models/yolo26n_detector.onnx models/binary_filter.onnx models/mobilenet_classifier.onnx; do
-    if [ ! -f "${MODEL}" ]; then
-        echo "ERROR: Model not found: ${MODEL}"
-        MISSING_MODELS=1
-    fi
-done
+if [ ! -f "models/yolo26n_detector.onnx" ] && [ ! -f "models/yolo26n_ncnn/model.ncnn.param" ]; then
+    echo "ERROR: Neither models/yolo26n_detector.onnx nor models/yolo26n_ncnn/model.ncnn.param found."
+    MISSING_MODELS=1
+fi
+if [ ! -f "models/binary_filter.onnx" ] && [ ! -f "models/binary_filter_ncnn/model.ncnn.param" ]; then
+    echo "ERROR: Neither models/binary_filter.onnx nor models/binary_filter_ncnn/model.ncnn.param found."
+    MISSING_MODELS=1
+fi
+if [ ! -f "models/mobilenet_classifier.onnx" ] && [ ! -f "models/mobilenet_ncnn/model.ncnn.param" ]; then
+    echo "ERROR: Neither models/mobilenet_classifier.onnx nor models/mobilenet_ncnn/model.ncnn.param found."
+    MISSING_MODELS=1
+fi
 
 if [ "${MISSING_MODELS}" -eq 1 ]; then
-    echo "Aborting. Ensure all three ONNX models are placed in models/ before running."
+    echo "Aborting. Ensure required ONNX/NCNN models are placed in models/ before running."
     exit 1
 fi
 

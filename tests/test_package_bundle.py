@@ -47,8 +47,16 @@ class TestPackageBundle(unittest.TestCase):
 
         # Check models
         self.assertTrue((bundle_dir / "models" / "yolo26n_detector.onnx").exists())
+        self.assertTrue((bundle_dir / "models" / "yolo26n_ncnn" / "model.ncnn.param").exists())
+        self.assertTrue((bundle_dir / "models" / "yolo26n_ncnn" / "model.ncnn.bin").exists())
+        self.assertTrue((bundle_dir / "models" / "binary_filter_ncnn" / "model.ncnn.param").exists())
+        self.assertTrue((bundle_dir / "models" / "binary_filter_ncnn" / "model.ncnn.bin").exists())
+        self.assertTrue((bundle_dir / "models" / "mobilenet_ncnn" / "model.ncnn.param").exists())
+        self.assertTrue((bundle_dir / "models" / "mobilenet_ncnn" / "model.ncnn.bin").exists())
+        self.assertTrue((bundle_dir / "models" / "mobilenet_ncnn" / "preprocessor_config.json").exists())
         self.assertTrue((bundle_dir / "models" / "binary_filter.onnx").exists())
         self.assertTrue((bundle_dir / "models" / "mobilenet_classifier.onnx").exists())
+        self.assertTrue((bundle_dir / "models" / "class_labels_120.json").exists())
 
         # Check test_images
         test_images = list((bundle_dir / "test_images").glob("*.jpg"))
@@ -60,6 +68,7 @@ class TestPackageBundle(unittest.TestCase):
         self.assertTrue(req_file.exists())
         content = req_file.read_text()
         self.assertIn("onnxruntime", content)
+        self.assertIn("ncnn", content)
         self.assertIn("opencv-python-headless", content)
         self.assertIn("psutil", content)
         self.assertIn("numpy<2", content)

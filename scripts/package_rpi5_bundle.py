@@ -21,6 +21,7 @@ REQUIREMENTS_RPI5_CONTENT = """# ===============================================
 # PlanktonAI Edge Runtime Dependencies - Raspberry Pi 5 (ARM64)
 # =============================================================================
 onnxruntime>=1.16.0
+ncnn>=1.0.20240000
 opencv-python-headless>=4.8.0
 numpy<2.0.0
 psutil>=5.9.0
@@ -58,6 +59,27 @@ def package_bundle(
             shutil.copy2(src, dst)
         else:
             print(f"  WARNING: {src} does not exist yet.")
+
+    # Copy NCNN models if exported
+    ncnn_root = models_src.parent / "ncnn"
+    ncnn_mapping = [
+        ("yolo26n_detector", "yolo26n_ncnn", ("model.ncnn.param", "model.ncnn.bin")),
+        ("binary_filter", "binary_filter_ncnn", ("model.ncnn.param", "model.ncnn.bin")),
+        ("mobilenet_classifier", "mobilenet_ncnn", ("model.ncnn.param", "model.ncnn.bin", "preprocessor_config.json")),
+    ]
+    for src_name, dst_name, req_files in ncnn_mapping:
+        ncnn_src = ncnn_root / src_name
+        if all((ncnn_src / f).exists() for f in req_files):
+            ncnn_dst = models_dst / dst_name
+            ncnn_dst.mkdir(parents=True, exist_ok=True)
+            for fname in req_files:
+                shutil.copy2(ncnn_src / fname, ncnn_dst / fname)
+            print(f"  -> Copying {dst_name} ({', '.join(req_files)})")
+
+    labels_src = models_src.parent / "class_labels_120.json"
+    if labels_src.exists():
+        shutil.copy2(labels_src, models_dst / "class_labels_120.json")
+        print("  -> Copying class_labels_120.json (120 species labels)")
 
     # 2. Provision test images
     packaged_count = 0

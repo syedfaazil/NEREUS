@@ -131,46 +131,58 @@ When the benchmark finishes, it outputs a formatted summary table:
 ======================================================================
 
 [1] HARDWARE & SYSTEM STATUS:
-  CPU Utilization   : 88.5%
-  Memory Footprint  : 250.45 MB (Peak RSS)
-  Core Temperature  : 52.4 °C
-  Throttling Status : 0x0 (Optimal - No Throttling)
+  CPU Utilization    : 88.4%
+  Memory Footprint   : 127.83 MB (Peak RSS)
+  Core Temperature   : 49.9 °C
+  Throttling Status  : 0x0 (Optimal - No Throttling)
+  YOLO Backend       : NCNN
+  Classifier Backend : NCNN
 
 [2] ISOLATED MODEL MICRO-BENCHMARKS:
   +----------------------+------------+--------------+-----------+---------+
   | Model                | Batch Size | Mean Latency | P95 Lat.  | FPS     |
   +----------------------+------------+--------------+-----------+---------+
-  | YOLO26n Detector     | 1          |    28.50 ms  |  30.10 ms |   35.1  |
-  | Binary Filter        | 1          |     1.45 ms  |   1.60 ms |  689.6  |
-  | Binary Filter        | 4          |     3.90 ms  |   4.10 ms | 1025.6  |
-  | Binary Filter        | 8          |     6.80 ms  |   7.20 ms | 1176.5  |
-  | MobileNet Classifier | 1          |     6.85 ms  |   7.20 ms |  145.9  |
-  | MobileNet Classifier | 4          |    21.20 ms  |  22.50 ms |  188.7  |
-  | MobileNet Classifier | 8          |    39.50 ms  |  41.00 ms |  202.5  |
+  | YOLO26n (ncnn)       | 1          |    28.44 ms |  28.70 ms |   35.2  |
+  | Binary (ncnn)        | 1          |     1.52 ms |   1.70 ms |  658.9  |
+  | Binary (ncnn)        | 4          |     6.53 ms |   7.49 ms |  612.3  |
+  | Binary (ncnn)        | 8          |    13.41 ms |  14.65 ms |  596.6  |
+  | MobileNet (ncnn)     | 1          |     3.33 ms |   3.44 ms |  300.3  |
+  | MobileNet (ncnn)     | 4          |    13.43 ms |  13.58 ms |  297.9  |
+  | MobileNet (ncnn)     | 8          |    26.78 ms |  26.93 ms |  298.7  |
   +----------------------+------------+--------------+-----------+---------+
 
 [3] END-TO-END PIPELINE MACRO-BENCHMARKS:
-  Total Pipeline Latency : 65.20 ms (P95: 78.4 ms)
-  Full Pipeline FPS      : 15.33 FPS
-  Avg Objects / Frame    : 14.0 detections (5.0 biological)
+  Total Pipeline Latency : 77.75 ms (P95: 149.39 ms)
+  Full Pipeline FPS      : 12.86 FPS
+  Avg Objects / Frame    : 9.6 detections (3.2 biological)
 
   Cascade Stage Breakdown:
-    - Stage 1 Preprocess              :   2.40 ms  ( 3.7%)
-    - Stage 2 Yolo                    :  32.10 ms  (49.2%)
-    - Stage 3 Binary Filter           :   7.50 ms  (11.5%)
-    - Stage 4 Classifier              :  23.20 ms  (35.6%)
+    - Stage 1 Preprocess              :   1.86 ms  ( 2.4%)
+    - Stage 2 Yolo                    :  28.91 ms  (37.2%)
+    - Stage 3 Binary Filter           :  18.65 ms  (24.0%)
+    - Stage 4 Classifier              :  28.31 ms  (36.4%)
 ======================================================================
 ```
 
 ### Key Metrics to Look For:
-1. **Total Pipeline FPS:** Typically 15–25 FPS on Pi 5 CPU depending on organism density per frame.
+1. **Total Pipeline FPS:** Measured **12.86 FPS** (`77.75 ms`/frame) on Pi 5 CPU with NCNN FP32 at ~9.6 detections (3.2 biological) per frame.
 2. **Throttling Status:** Should read `0x0 (Optimal - No Throttling)`. If `0x4` (Currently throttled) or `0x8` (Soft temperature limit) appears, active cooling is required.
-3. **RAM Footprint:** Typically ~250 MB total RSS, leaving over 3.7 GB free on a 4GB Pi.
+3. **RAM Footprint:** Measured **127.83 MB** peak RSS, leaving over 3.8 GB free on a 4GB Pi.
 4. **Structured JSON:** Complete run data is recorded in `benchmark_report.json` for easy plotting and paper documentation.
 
 ---
 
-## 8. Troubleshooting
+## 8. Running Live Inference & Biodiversity Export
+
+Run `infer_rpi5.py` on an image, a folder of images, or a live camera feed (`--camera`) to generate annotated frames, `detections.csv`, `species_counts.csv`, and `summary.json` (with Shannon, Simpson, and Evenness indices across 120 classes):
+
+```bash
+./venv_rpi5/bin/python3 infer_rpi5.py --input test_images --output outputs
+```
+
+---
+
+## 9. Troubleshooting
 
 * **Permission error on `vcgencmd`:**
   If temperature or throttling cannot be read, add the user to the `video` group:

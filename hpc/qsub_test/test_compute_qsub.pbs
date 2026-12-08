@@ -1,0 +1,34 @@
+#!/bin/bash
+#PBS -N nereus_qsub_test
+#PBS -q testq
+#PBS -l select=1:ncpus=1
+#PBS -l walltime=00:05:00
+#PBS -j oe
+#PBS -o hpc/qsub_test/qsub_test.log
+
+cd "${PBS_O_WORKDIR}"
+
+echo "=== NEREUS Compute Node qsub Check ==="
+echo "Host: $(hostname)"
+echo "Date: $(date)"
+
+if ! command -v qsub >/dev/null 2>&1; then
+    echo "qsub binary not found on compute node."
+    echo "RESULT: COMPUTE_QSUB_ALLOWED=false"
+    exit 0
+fi
+
+echo "qsub path: $(command -v qsub)"
+qsub --version 2>&1 || true
+
+# Submit a held dummy job (-h) so it never runs, then immediately delete it
+CHILD_ID=$(qsub -h hpc/qsub_test/dummy_child.pbs 2>&1)
+RC=$?
+echo "qsub -h exit=$RC output=$CHILD_ID"
+
+if [ $RC -eq 0 ] && [ -n "$CHILD_ID" ]; then
+    qdel "$CHILD_ID" >/dev/null 2>&1 || true
+    echo "RESULT: COMPUTE_QSUB_ALLOWED=true"
+else
+    echo "RESULT: COMPUTE_QSUB_ALLOWED=false"
+fi

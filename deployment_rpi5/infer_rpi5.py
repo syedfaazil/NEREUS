@@ -38,6 +38,36 @@ def load_class_labels(labels_path: Path) -> Dict[int, str]:
     return {int(k): str(v) for k, v in raw.items()}
 
 
+def load_calibration(cal_path: Optional[Path]) -> Dict[str, float]:
+    """Load temperature and threshold calibration JSON if present."""
+    defaults = {"temperature": 1.0, "stage2_threshold": 0.5, "species_threshold": 0.35}
+    if cal_path is None or not cal_path.exists():
+        return defaults
+    data = json.loads(cal_path.read_text())
+    return {
+        "temperature": float(data.get("temperature", 1.0)),
+        "stage2_threshold": float(data.get("stage2_threshold", 0.5)),
+        "species_threshold": float(data.get("species_threshold", 0.35)),
+    }
+
+
+def resolve_species_name(
+    cls_id: Optional[int],
+    species_conf: Optional[float],
+    labels: Dict[int, str],
+    species_threshold: float = 0.35,
+) -> tuple:
+    """Resolve species name or fall back to Unknown_<HigherTaxa> when below threshold."""
+    if cls_id is None:
+        return ("Unknown_Plankton", True)
+    raw_name = labels.get(cls_id, f"class_{cls_id}")
+    if species_conf is not None and species_conf < species_threshold:
+        higher = raw_name.split("__")[0] if "__" in raw_name else raw_name.split("_")[0]
+        higher = higher or "Plankton"
+        return (f"Unknown_{higher}", True)
+    return (raw_name, False)
+
+
 def compute_diversity_indices(species_counts: Dict[str, int]) -> Dict[str, Any]:
     """Compute Species Richness, Shannon (H'), Simpson (1-D), and Pielou Evenness (J')."""
     filtered = {k: v for k, v in species_counts.items() if v > 0}
@@ -71,6 +101,7 @@ def annotate_frame(
     detections: List[Dict[str, Any]],
     labels: Dict[int, str],
     draw_artifacts: bool = False,
+    species_threshold: float = 0.35,
 ) -> np.ndarray:
     """Draw bounding boxes and species labels on a copy of the frame."""
     vis = frame.copy()
@@ -82,10 +113,12 @@ def annotate_frame(
         x1, y1, x2, y2 = det["bbox"]
         if is_bio:
             cls_id = det["species_class"]
-            full_name = labels.get(cls_id, f"class_{cls_id}")
+            sp_conf = det.get("species_confidence")
+            full_name, is_unknown = resolve_species_name(cls_id, sp_conf, labels, species_threshold)
             short_name = full_name.split("__")[0]
-            label = f"{short_name} {det['confidence']:.2f}"
-            color = (46, 204, 113)
+            conf_val = sp_conf if sp_conf is not None else det["confidence"]
+            label = f"{short_name} {conf_val:.2f}"
+            color = (0, 191, 255) if is_unknown else (46, 204, 113)
         else:
             label = f"artifact {det['confidence']:.2f}"
             color = (140, 140, 140)
@@ -124,6 +157,8 @@ def _export_outputs(
         "is_plankton",
         "species_id",
         "species_name",
+        "species_confidence",
+        "is_unknown",
     ]
     with open(out_dir / "detections.csv", "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=det_fields)
@@ -146,6 +181,8 @@ def run_inference(
     models_dir: Path = SCRIPT_DIR / "models",
     out_dir: Path = SCRIPT_DIR / "outputs",
     labels_path: Optional[Path] = None,
+    calibration_path: Optional[Path] = None,
+    species_threshold: Optional[float] = None,
     camera_idx: Optional[int] = None,
     max_frames: int = 10,
     conf_thresh: float = 0.25,
@@ -153,18 +190,26 @@ def run_inference(
     num_threads: int = 4,
     yolo_backend: str = "auto",
     classifier_backend: str = "auto",
+    precision: str = "fp32",
+    use_lcn: bool = True,
+    yolo_imgsz: int = 416,
     save_annotated: bool = True,
     draw_artifacts: bool = False,
 ) -> Dict[str, Any]:
     """Run full-cascade inference on image(s) or camera frames and export reports."""
     resolved_labels = labels_path or (models_dir / "class_labels_120.json")
     labels = load_class_labels(resolved_labels)
+    cal = load_calibration(calibration_path or (models_dir / "calibration.json"))
+    eff_sp_thresh = species_threshold if species_threshold is not None else cal["species_threshold"]
 
     pipeline = ONNXPipeline(
         models_dir=str(models_dir),
         num_threads=num_threads,
         yolo_backend=yolo_backend,
         classifier_backend=classifier_backend,
+        precision=precision,
+        use_lcn=use_lcn,
+        yolo_imgsz=yolo_imgsz,
     )
 
     frames_iter: List[tuple] = []
@@ -206,9 +251,16 @@ def run_inference(
     latencies_ms: List[float] = []
     total_det = 0
     total_bio = 0
+    unknown_count = 0
 
     for image_name, frame in frames_iter:
-        res = pipeline.process_frame(frame, conf_thresh=conf_thresh, iou_thresh=iou_thresh)
+        res = pipeline.process_frame(
+            frame,
+            conf_thresh=conf_thresh,
+            iou_thresh=iou_thresh,
+            stage2_threshold=cal["stage2_threshold"],
+            temperature=cal["temperature"],
+        )
         latencies_ms.append(res["total_latency_ms"])
         total_det += res["num_detections"]
         total_bio += res["num_biological"]
@@ -216,11 +268,15 @@ def run_inference(
         for det_idx, det in enumerate(res["detections"]):
             x1, y1, x2, y2 = det["bbox"]
             cls_id = det["species_class"]
+            sp_conf = det.get("species_confidence")
             if det["is_plankton"] and cls_id is not None:
-                species_name = labels.get(cls_id, f"class_{cls_id}")
+                species_name, is_unknown = resolve_species_name(cls_id, sp_conf, labels, eff_sp_thresh)
+                if is_unknown:
+                    unknown_count += 1
                 species_counts[species_name] += 1
             else:
                 species_name = "artifact"
+                is_unknown = False
 
             detection_rows.append({
                 "image": image_name,
@@ -233,10 +289,18 @@ def run_inference(
                 "is_plankton": det["is_plankton"],
                 "species_id": cls_id if cls_id is not None else "",
                 "species_name": species_name,
+                "species_confidence": round(sp_conf, 4) if sp_conf is not None else "",
+                "is_unknown": is_unknown,
             })
 
         if save_annotated:
-            vis = annotate_frame(frame, res["detections"], labels, draw_artifacts=draw_artifacts)
+            vis = annotate_frame(
+                frame,
+                res["detections"],
+                labels,
+                draw_artifacts=draw_artifacts,
+                species_threshold=eff_sp_thresh,
+            )
             cv2.imwrite(str(out_dir / f"annotated_{image_name}"), vis)
 
     mean_ms = float(np.mean(latencies_ms))
@@ -246,10 +310,16 @@ def run_inference(
         "yolo_backend": pipeline.yolo_backend,
         "classifier_backend": pipeline.classifier_backend,
         "labels_loaded": len(labels),
+        "calibration": {
+            "temperature": cal["temperature"],
+            "stage2_threshold": cal["stage2_threshold"],
+            "species_threshold": eff_sp_thresh,
+        },
         "total_images": len(frames_iter),
         "total_detections": total_det,
         "total_biological": total_bio,
         "total_artifacts": total_det - total_bio,
+        "unknown_count": unknown_count,
         "mean_latency_ms": round(mean_ms, 2),
         "fps": round(1000.0 / mean_ms, 2) if mean_ms > 0 else 0.0,
         "biodiversity": biodiversity,
@@ -268,12 +338,17 @@ def main():
     parser.add_argument("--max-frames", type=int, default=10, help="Frames to capture in camera mode")
     parser.add_argument("--models-dir", type=str, default=str(SCRIPT_DIR / "models"), help="Models directory")
     parser.add_argument("--labels", type=str, default=None, help="Path to class_labels_120.json")
+    parser.add_argument("--calibration", type=str, default=None, help="Path to calibration.json")
+    parser.add_argument("--species-conf", type=float, default=None, help="Min species probability before Unknown_<HigherTaxa> fallback")
     parser.add_argument("--out-dir", type=str, default=str(SCRIPT_DIR / "outputs"), help="Output directory")
     parser.add_argument("--conf", type=float, default=0.25, help="YOLO confidence threshold")
     parser.add_argument("--iou", type=float, default=0.45, help="YOLO NMS IoU threshold")
     parser.add_argument("--threads", type=int, default=4, help="CPU thread count")
     parser.add_argument("--yolo-backend", choices=["auto", "onnx", "ncnn"], default="auto")
     parser.add_argument("--classifier-backend", choices=["auto", "onnx", "ncnn"], default="auto")
+    parser.add_argument("--precision", choices=["fp32", "fp16", "int8"], default="fp32")
+    parser.add_argument("--no-lcn", action="store_true", help="Ablation: skip Stage 4 LCN")
+    parser.add_argument("--yolo-imgsz", type=int, default=416, help="YOLO input size (320 or 416)")
     parser.add_argument("--no-save-images", action="store_true", help="Skip saving annotated images")
     parser.add_argument("--draw-artifacts", action="store_true", help="Also draw filtered artifact boxes")
     args = parser.parse_args()
@@ -283,6 +358,8 @@ def main():
         models_dir=Path(args.models_dir),
         out_dir=Path(args.out_dir),
         labels_path=Path(args.labels) if args.labels else None,
+        calibration_path=Path(args.calibration) if args.calibration else None,
+        species_threshold=args.species_conf,
         camera_idx=args.camera,
         max_frames=args.max_frames,
         conf_thresh=args.conf,
@@ -290,6 +367,9 @@ def main():
         num_threads=args.threads,
         yolo_backend=args.yolo_backend,
         classifier_backend=args.classifier_backend,
+        precision=args.precision,
+        use_lcn=not args.no_lcn,
+        yolo_imgsz=args.yolo_imgsz,
         save_annotated=not args.no_save_images,
         draw_artifacts=args.draw_artifacts,
     )

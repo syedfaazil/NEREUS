@@ -160,11 +160,31 @@ class DatasetPreparer:
             }, f, indent=2)
         print(f"Hierarchy mapping saved to {hierarchy_file} ({len(self.higher_to_id)} higher-level taxa)")
     
+    def letterbox_image(self, img: np.ndarray, size: int, pad_color: int = 255) -> np.ndarray:
+        """Resize image preserving aspect ratio and pad to square (size x size)."""
+        h, w = img.shape[:2]
+        if h == 0 or w == 0:
+            return np.full((size, size, 3), pad_color, dtype=np.uint8)
+        scale = size / max(h, w)
+        new_w = max(1, int(round(w * scale)))
+        new_h = max(1, int(round(h * scale)))
+        interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+        resized = cv2.resize(img, (new_w, new_h), interpolation=interp)
+        top = (size - new_h) // 2
+        bottom = size - new_h - top
+        left = (size - new_w) // 2
+        right = size - new_w - left
+        value = [pad_color, pad_color, pad_color] if resized.ndim == 3 else pad_color
+        return cv2.copyMakeBorder(
+            resized, top, bottom, left, right, cv2.BORDER_CONSTANT, value=value
+        )
+
     def prepare_classification_dataset(self, 
                                       train_split: float = 0.7,
                                       val_split: float = 0.15,
                                       test_split: float = 0.15,
-                                      sample_fraction: float = 1.0):
+                                      sample_fraction: float = 1.0,
+                                      seed: int = 42):
         """
         Prepare dataset for classification training
         
@@ -173,8 +193,10 @@ class DatasetPreparer:
             val_split: Proportion for validation
             test_split: Proportion for testing
             sample_fraction: Fraction of dataset to use (0.0 to 1.0)
+            seed: Random seed for reproducible splitting
         """
         print("\nPreparing classification dataset...")
+        rng = np.random.default_rng(seed)
         
         # Create directories
         for split in ['train', 'val', 'test']:
@@ -186,11 +208,11 @@ class DatasetPreparer:
         for class_name, class_id in self.class_to_id.items():
             class_dir = self.images_dir / class_name
             if not class_dir.exists(): continue
-            imgs = list(class_dir.glob('*.jpg')) + list(class_dir.glob('*.png'))
+            imgs = sorted(list(class_dir.glob('*.jpg')) + list(class_dir.glob('*.png')))
             if len(imgs) > 0:
                 class_images[class_name] = imgs
 
-        # 2. Group rare classes
+        # 2. Group rare classes (< 5 samples) into rare_species
         rare_images = []
         regular_classes = {}
         for cname, imgs in class_images.items():
@@ -214,15 +236,11 @@ class DatasetPreparer:
                         'num_classes': len(self.class_to_id)
                     }, f, indent=2)
 
-        # 3. Process classes
+        # 3. Split FIRST, then oversample rare_species inside train only (prevents data leakage)
         stats = {'train': 0, 'val': 0, 'test': 0}
         for class_name, images in tqdm(regular_classes.items(), desc="Processing classes"):
-            np.random.shuffle(images)
-            
-            # Oversample rare_species so the model actually learns its features
-            if class_name == 'rare_species' and len(images) < 50:
-                repeats = (50 // len(images)) + 1
-                images = (images * repeats)[:50]
+            perm = rng.permutation(len(images))
+            images = [images[i] for i in perm]
             
             # Subsample if requested
             if sample_fraction < 1.0:
@@ -238,9 +256,13 @@ class DatasetPreparer:
             train_images = images[:n_train]
             val_images = images[n_train:n_train + n_val]
             test_images = images[n_train + n_val:]
+
+            # Oversample rare_species in train split only so val/test stay leak-free
+            if class_name == 'rare_species' and 0 < len(train_images) < 50:
+                repeats = (50 // len(train_images)) + 1
+                train_images = (train_images * repeats)[:50]
             
-            # Copy (and optionally resize) images to respective directories
-            
+            # Copy (and optionally letterbox) images to respective directories
             def process_image(args):
                 split, i, img_path, class_name = args
                 split_class_dir = self.classification_dir / split / class_name
@@ -249,8 +271,7 @@ class DatasetPreparer:
                 if self.resize_to is not None:
                     img = cv2.imread(str(img_path))
                     if img is not None:
-                        img = cv2.resize(img, (self.resize_to, self.resize_to),
-                                         interpolation=cv2.INTER_AREA)
+                        img = self.letterbox_image(img, self.resize_to)
                         cv2.imwrite(str(dst), img,
                                     [cv2.IMWRITE_JPEG_QUALITY, 90])
                     else:
@@ -282,24 +303,24 @@ class DatasetPreparer:
         print(f"  Test: {stats['test']} images")
         print(f"  Location: {self.classification_dir}")
     
+    def _resolve_yolo_class_id(self, class_name: str, class_id: int, binary_yolo: bool) -> int:
+        """Map class to 0=artifact, 1=plankton when binary_yolo=True, else return original ID."""
+        if not binary_yolo:
+            return class_id
+        higher = getattr(self, "hierarchy", {}).get(class_name, "plankton")
+        return 0 if higher == "artifact" else 1
+
     def prepare_detection_dataset(self,
                                   train_split: float = 0.7,
                                   val_split: float = 0.15,
                                   test_split: float = 0.15,
                                   create_composite: bool = True,
                                   images_per_composite: int = 5,
-                                  sample_fraction: float = 1.0):
+                                  sample_fraction: float = 1.0,
+                                  binary_yolo: bool = False):
         """
         Prepare dataset for YOLO detection training
         Creates composite images with multiple specimens
-        
-        Args:
-            train_split: Proportion for training
-            val_split: Proportion for validation
-            test_split: Proportion for testing
-            create_composite: Whether to create composite images
-            images_per_composite: Number of specimens per composite
-            sample_fraction: Fraction of dataset to use
         """
         print("\nPreparing detection dataset...")
         
@@ -310,15 +331,15 @@ class DatasetPreparer:
         
         if create_composite:
             self._create_composite_images(train_split, val_split, test_split, 
-                                         images_per_composite, sample_fraction)
+                                         images_per_composite, sample_fraction, binary_yolo=binary_yolo)
         else:
-            self._create_single_object_dataset(train_split, val_split, test_split, sample_fraction)
+            self._create_single_object_dataset(train_split, val_split, test_split, sample_fraction, binary_yolo=binary_yolo)
         
         # Create data.yaml for YOLO
-        self._create_yolo_yaml()
+        self._create_yolo_yaml(binary_yolo=binary_yolo)
     
     def _create_composite_images(self, train_split, val_split, test_split, 
-                                images_per_composite, sample_fraction=1.0):
+                                images_per_composite, sample_fraction=1.0, binary_yolo: bool = False):
         """Create composite images with multiple specimens"""
         print("Creating composite images...")
         
@@ -332,8 +353,9 @@ class DatasetPreparer:
                     np.random.shuffle(images)
                     images = images[:int(len(images) * sample_fraction)]
                 
+                mapped_id = self._resolve_yolo_class_id(class_name, class_id, binary_yolo)
                 for img_path in images:
-                    all_images.append((img_path, class_id))
+                    all_images.append((img_path, mapped_id))
         
         np.random.shuffle(all_images)
         
@@ -430,7 +452,7 @@ class DatasetPreparer:
             
         return canvas, annotations
     
-    def _create_single_object_dataset(self, train_split, val_split, test_split, sample_fraction=1.0):
+    def _create_single_object_dataset(self, train_split, val_split, test_split, sample_fraction=1.0, binary_yolo: bool = False):
         """Create dataset with single objects (simpler approach)"""
         print("Creating single-object detection dataset...")
         
@@ -462,6 +484,7 @@ class DatasetPreparer:
                 'test': images[n_train + n_val:]
             }
             
+            mapped_id = self._resolve_yolo_class_id(class_name, class_id, binary_yolo)
             for split_name, split_images in splits.items():
                 for img_path in split_images:
                     # Copy image
@@ -472,23 +495,25 @@ class DatasetPreparer:
                     label_path = self.yolo_dir / split_name / 'labels' / f"{img_path.stem}.txt"
                     with open(label_path, 'w') as f:
                         # Center of image, full size
-                        f.write(f"{class_id} 0.5 0.5 0.9 0.9\n")
+                        f.write(f"{mapped_id} 0.5 0.5 0.9 0.9\n")
                         
-    def _create_yolo_yaml(self):
+    def _create_yolo_yaml(self, binary_yolo: bool = False):
         """Create data.yaml for YOLO training"""
         import yaml
         
         yaml_path = self.yolo_dir / 'data.yaml'
         
-        # Sort classes by ID to ensure correct mapping
-        sorted_classes = [self.id_to_class[i] for i in range(len(self.id_to_class))]
+        if binary_yolo:
+            sorted_classes = ['artifact', 'plankton']
+        else:
+            sorted_classes = [self.id_to_class[i] for i in range(len(self.id_to_class))]
         
         data = {
             'path': str(self.yolo_dir),
             'train': 'train/images',
             'val': 'val/images',
             'test': 'test/images',
-            'nc': len(self.class_to_id),
+            'nc': len(sorted_classes),
             'names': sorted_classes
         }
         
@@ -532,6 +557,10 @@ def main():
                         help='Create prepared_dataset.tar.gz after preparation')
     parser.add_argument('--output-dir', type=str, default=None,
                         help='Directory to extract and prepare datasets (use for fast scratch disk on HPC)')
+    parser.add_argument('--seed', type=int, default=42,
+                        help='Random seed for reproducible train/val/test splitting')
+    parser.add_argument('--binary-yolo', action='store_true',
+                        help='Emit 2-class YOLO labels (0=artifact, 1=plankton) to bypass Stage 3')
     args = parser.parse_args()
     
     print("=" * 50)
@@ -541,7 +570,7 @@ def main():
     if args.sample < 1.0:
         print(f"NOTE: Using {args.sample*100:.0f}% of the dataset")
     if args.resize:
-        print(f"NOTE: Images will be resized to {args.resize}x{args.resize}px")
+        print(f"NOTE: Images will be letterboxed to {args.resize}x{args.resize}px")
     if args.output_archive:
         print("NOTE: Will create prepared_dataset.tar.gz after preparation")
     
@@ -574,7 +603,8 @@ def main():
         train_split=0.7,
         val_split=0.15,
         test_split=0.15,
-        sample_fraction=args.sample
+        sample_fraction=args.sample,
+        seed=args.seed,
     )
     
     # Detection dataset (with composite images)
@@ -584,7 +614,8 @@ def main():
         test_split=0.15,
         create_composite=True,
         images_per_composite=5,
-        sample_fraction=args.sample
+        sample_fraction=args.sample,
+        binary_yolo=args.binary_yolo,
     )
     
     print("\n" + "=" * 50)

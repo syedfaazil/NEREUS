@@ -1,0 +1,8 @@
+#!/bin/bash
+#PBS -N nereus_dummy_child
+#PBS -q testq
+#PBS -l select=1:ncpus=1
+#PBS -l walltime=00:01:00
+#PBS -j oe
+
+echo "Dummy child job executed on $(hostname)"

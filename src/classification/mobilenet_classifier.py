@@ -30,16 +30,35 @@ import json
 class FocalLoss(nn.Module):
     """
     Focal Loss for handling extreme class imbalance (e.g. rare species vs detritus).
-    Down-weights well-classified examples to focus on hard examples.
+    Supports optional per-class weights and label smoothing.
     """
-    def __init__(self, alpha=1.0, gamma=2.0, reduction='mean'):
+    def __init__(
+        self,
+        alpha: float = 1.0,
+        gamma: float = 2.0,
+        reduction: str = 'mean',
+        weight: Optional[torch.Tensor] = None,
+        label_smoothing: float = 0.0,
+    ):
         super().__init__()
         self.alpha = alpha
         self.gamma = gamma
         self.reduction = reduction
+        self.label_smoothing = label_smoothing
+        if weight is not None:
+            self.register_buffer("weight", weight.float())
+        else:
+            self.weight = None
 
     def forward(self, inputs: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        ce_loss = F.cross_entropy(inputs, targets, reduction='none')
+        weight = self.weight.to(inputs.device) if self.weight is not None else None
+        ce_loss = F.cross_entropy(
+            inputs,
+            targets,
+            weight=weight,
+            reduction='none',
+            label_smoothing=self.label_smoothing,
+        )
         pt = torch.exp(-ce_loss)
         focal_loss = self.alpha * (1 - pt) ** self.gamma * ce_loss
 
@@ -48,6 +67,149 @@ class FocalLoss(nn.Module):
         elif self.reduction == 'sum':
             return focal_loss.sum()
         return focal_loss
+
+
+def compute_classification_metrics(
+    preds: np.ndarray,
+    targets: np.ndarray,
+    num_classes: int,
+) -> Dict[str, float]:
+    """Compute accuracy, Macro-F1, Macro-F2, Macro-F0.5, and binary class-1 F2."""
+    preds = np.asarray(preds, dtype=np.int64)
+    targets = np.asarray(targets, dtype=np.int64)
+    if targets.size == 0:
+        return {"accuracy": 0.0, "macro_f1": 0.0, "macro_f2": 0.0, "macro_f05": 0.0, "pos_f2": 0.0}
+
+    cm = np.bincount(targets * num_classes + preds, minlength=num_classes * num_classes).reshape(
+        num_classes, num_classes
+    )
+    tp = np.diag(cm).astype(np.float64)
+    fp = cm.sum(axis=0).astype(np.float64) - tp
+    fn = cm.sum(axis=1).astype(np.float64) - tp
+
+    def _f_beta(beta: float) -> np.ndarray:
+        b2 = beta * beta
+        denom = (1.0 + b2) * tp + b2 * fn + fp
+        return np.where(denom > 0, (1.0 + b2) * tp / denom, 0.0)
+
+    support = cm.sum(axis=1) > 0
+    f1 = _f_beta(1.0)
+    f2 = _f_beta(2.0)
+    f05 = _f_beta(0.5)
+
+    acc = float((preds == targets).mean() * 100.0)
+    macro_f1 = float(f1[support].mean()) if support.any() else 0.0
+    macro_f2 = float(f2[support].mean()) if support.any() else 0.0
+    macro_f05 = float(f05[support].mean()) if support.any() else 0.0
+    pos_f2 = float(f2[1]) if num_classes >= 2 else macro_f2
+
+    return {
+        "accuracy": acc,
+        "macro_f1": macro_f1,
+        "macro_f2": macro_f2,
+        "macro_f05": macro_f05,
+        "pos_f2": pos_f2,
+    }
+
+
+class ModelEMA:
+    """Exponential Moving Average shadow weights for smoother validation convergence."""
+
+    def __init__(self, model: nn.Module, decay: float = 0.9999):
+        self.decay = decay
+        self.shadow: Dict[str, torch.Tensor] = {
+            k: v.detach().clone()
+            for k, v in model.state_dict().items()
+            if v.dtype.is_floating_point
+        }
+
+    @torch.no_grad()
+    def update(self, model: nn.Module) -> None:
+        for k, v in model.state_dict().items():
+            if k in self.shadow:
+                self.shadow[k].mul_(self.decay).add_(v.detach(), alpha=1.0 - self.decay)
+
+    def apply_to(self, model: nn.Module) -> Dict[str, torch.Tensor]:
+        backup = {k: v.detach().clone() for k, v in model.state_dict().items()}
+        state = model.state_dict()
+        for k, v in self.shadow.items():
+            if k in state:
+                state[k].copy_(v)
+        return backup
+
+    def state_dict(self) -> Dict[str, torch.Tensor]:
+        return {k: v.clone() for k, v in self.shadow.items()}
+
+    def load_state_dict(self, state: Dict[str, torch.Tensor]) -> None:
+        for k, v in state.items():
+            if k in self.shadow:
+                self.shadow[k].copy_(v.to(self.shadow[k].device))
+
+
+def calibrate_logits(
+    val_logits: np.ndarray,
+    val_labels: np.ndarray,
+    class_counts: Optional[np.ndarray] = None,
+    seed: int = 42,
+) -> Dict[str, float]:
+    """
+    Use Differential Evolution on CPU (or grid fallback if scipy is absent) to find
+    optimal Temperature (T) for NLL and logit-adjustment tau for Macro-F1.
+    """
+    try:
+        from scipy.optimize import differential_evolution
+    except ImportError:
+        differential_evolution = None
+
+    logits_t = torch.from_numpy(np.asarray(val_logits, dtype=np.float32))
+    labels_t = torch.from_numpy(np.asarray(val_labels, dtype=np.int64))
+    num_classes = logits_t.shape[1]
+
+    pre_preds = logits_t.argmax(dim=1).numpy()
+    pre_metrics = compute_classification_metrics(pre_preds, val_labels, num_classes)
+
+    def _nll(params):
+        temp = float(params[0])
+        return float(F.cross_entropy(logits_t / temp, labels_t).item())
+
+    if differential_evolution is not None:
+        res_t = differential_evolution(_nll, bounds=[(0.2, 5.0)], seed=seed, maxiter=40, polish=True)
+        best_temp = float(res_t.x[0])
+    else:
+        grid_t = np.linspace(0.2, 5.0, 25)
+        best_temp = float(min(grid_t, key=lambda t: _nll([t])))
+
+    best_tau = 0.0
+    post_macro_f1 = pre_metrics["macro_f1"]
+    if class_counts is not None and len(class_counts) == num_classes:
+        priors = np.maximum(np.asarray(class_counts, dtype=np.float32), 1.0)
+        priors = priors / priors.sum()
+        log_priors = torch.from_numpy(np.log(priors)).view(1, -1)
+
+        def _neg_macro_f1(params):
+            tau = float(params[0])
+            adj = (logits_t / best_temp) - tau * log_priors
+            preds = adj.argmax(dim=1).numpy()
+            return -compute_classification_metrics(preds, val_labels, num_classes)["macro_f1"]
+
+        if differential_evolution is not None:
+            res_tau = differential_evolution(
+                _neg_macro_f1, bounds=[(0.0, 1.5)], seed=seed, maxiter=40, polish=False
+            )
+            best_tau = float(res_tau.x[0])
+            post_macro_f1 = float(-res_tau.fun)
+        else:
+            grid_tau = np.linspace(0.0, 1.5, 31)
+            scores = [(_neg_macro_f1([tau]), float(tau)) for tau in grid_tau]
+            best_neg, best_tau = min(scores, key=lambda x: x[0])
+            post_macro_f1 = float(-best_neg)
+
+    return {
+        "temperature": round(best_temp, 4),
+        "logit_tau": round(best_tau, 4),
+        "pre_cal_macro_f1": round(pre_metrics["macro_f1"], 4),
+        "post_cal_macro_f1": round(post_macro_f1, 4),
+    }
 
 
 
@@ -154,6 +316,7 @@ class MobileNetClassifier:
         device: str = "cpu",
         use_embeddings: bool = True,
         embed_preprocessing: bool = True,
+        arch_name: Optional[str] = None,
     ):
         """
         Args:
@@ -166,12 +329,14 @@ class MobileNetClassifier:
             embed_preprocessing: Attach ZooScanPreprocessor to the model.
                                  When True, raw [0,1] images are accepted at
                                  inference time — no external CLAHE needed.
+            arch_name:           Optional timm model name (e.g. Swin-Base teacher).
         """
         self.num_classes = num_classes
         self.input_side = input_size       # scalar for resize
         self.device = device
         self.use_embeddings = use_embeddings
         self.embed_preprocessing = embed_preprocessing
+        self.arch_name = arch_name or 'mobilenetv4_conv_small.e2400_r224_in1k'
         self.model_type = "Unknown"
 
         # Build backbone
@@ -208,19 +373,22 @@ class MobileNetClassifier:
     # ── Construction helpers ────────────────────────────────────────────────
 
     def _build_model(self) -> nn.Module:
-        """Build MobileNetV4 (via timm) or fallback to MobileNetV3-Small."""
+        """Build timm backbone (MobileNetV4 default or custom teacher) or fallback to MobileNetV3-Small."""
         try:
             import timm
-            # Use MobileNetV4 for pure CPU optimization
             model = timm.create_model(
-                'mobilenetv4_conv_small.e2400_r224_in1k', 
-                pretrained=True, 
+                self.arch_name,
+                pretrained=True,
                 num_classes=self.num_classes
             )
-            self.model_type = "MobileNetV4-Conv-Small"
+            self.model_type = (
+                "MobileNetV4-Conv-Small"
+                if self.arch_name == 'mobilenetv4_conv_small.e2400_r224_in1k'
+                else self.arch_name
+            )
             return model
         except Exception as e:
-            print(f"timm / MobileNetV4 load failed ({e}), falling back to MobileNetV3-Small")
+            print(f"timm / {self.arch_name} load failed ({e}), falling back to MobileNetV3-Small")
             self.model_type = "MobileNetV3-Small"
             model = models.mobilenet_v3_small(weights="DEFAULT")
             model.classifier = nn.Sequential(
@@ -265,8 +433,13 @@ class MobileNetClassifier:
 
     def _load_weights(self, model_path: str):
         try:
-            state_dict = torch.load(model_path, map_location=self.device)
-            self.model.load_state_dict(state_dict)
+            ckpt = torch.load(model_path, map_location=self.device, weights_only=False)
+            if isinstance(ckpt, dict) and "model_state_dict" in ckpt:
+                self.model.load_state_dict(ckpt["model_state_dict"])
+                if self.preprocessor is not None and ckpt.get("preprocessor_state_dict"):
+                    self.preprocessor.load_state_dict(ckpt["preprocessor_state_dict"])
+            else:
+                self.model.load_state_dict(ckpt)
             print(f"Loaded weights from {model_path}")
         except Exception as e:
             print(f"Warning: Could not load weights: {e}")
@@ -564,119 +737,248 @@ class MobileNetClassifier:
 
     # ── Training ─────────────────────────────────────────────────────────────
 
+    def _set_backbone_trainable(self, trainable: bool) -> None:
+        """Freeze or unfreeze backbone while keeping classifier head and preprocessor trainable."""
+        if hasattr(self.model, "get_classifier"):
+            head = self.model.get_classifier()
+        elif hasattr(self.model, "classifier"):
+            head = self.model.classifier
+        else:
+            head = None
+
+        head_params = set(head.parameters()) if head is not None else set()
+        for param in self.model.parameters():
+            param.requires_grad = trainable or (param in head_params)
+        if self.preprocessor is not None:
+            for param in self.preprocessor.parameters():
+                param.requires_grad = True
+
     def train(
         self,
         train_loader,
         val_loader,
         epochs: int = 50,
-        learning_rate: float = 0.001,
+        learning_rate: float = 5e-4,
+        weight_decay: float = 0.02,
+        warmup_epochs: int = 3,
+        head_warmup_epochs: int = 3,
+        mixup_alpha: float = 0.2,
+        label_smoothing: float = 0.05,
+        class_weights: Optional[torch.Tensor] = None,
+        grad_clip: float = 1.0,
+        ema_decay: float = 0.9999,
         save_path: Optional[str] = None,
+        last_checkpoint_path: Optional[str] = None,
+        resume_from: Optional[str] = None,
         use_amp: bool = True,
-    ):
+        checkpoint_metric: str = "macro_f1",
+        teacher: Optional["MobileNetClassifier"] = None,
+        distill_alpha: float = 0.3,
+        distill_temp: float = 4.0,
+    ) -> Dict[str, float]:
         """
-        Train the classifier.
-
-        When embed_preprocessing=True, the preprocessor's learnable gamma
-        parameter is included in the optimiser so it adapts to the dataset.
-        The DataLoader transforms should NOT apply CLAHE or ImageNet
-        normalization when embed_preprocessing=True (the model does it).
-        See scripts/train_models.py for the correct transform setup.
+        Train the classifier with two-phase transfer learning, AdamW, cosine LR,
+        gradient clipping, EMA weights, Mixup, Macro-F1 checkpointing, resume support,
+        and optional online Knowledge Distillation from a frozen teacher.
         """
-        # Collect parameters: backbone + preprocessor (if embedded)
+        if teacher is not None:
+            teacher.model.eval()
+            for p in teacher.model.parameters():
+                p.requires_grad = False
+            if teacher.preprocessor is not None:
+                teacher.preprocessor.eval()
+                for p in teacher.preprocessor.parameters():
+                    p.requires_grad = False
         params = list(self.model.parameters())
         if self.preprocessor is not None:
             params += list(self.preprocessor.parameters())
 
-        self.model.train()
-        if self.preprocessor is not None:
-            self.preprocessor.train()
-
         if self.device == "cuda":
             torch.backends.cudnn.benchmark = True
 
-        criterion = FocalLoss(gamma=2.0) # Replaced CrossEntropyLoss with FocalLoss
-        optimizer = torch.optim.Adam(params, lr=learning_rate)
-        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-            optimizer, mode="min", patience=5, factor=0.5
+        criterion = FocalLoss(
+            gamma=2.0,
+            weight=class_weights,
+            label_smoothing=label_smoothing,
         )
-        scaler = torch.cuda.amp.GradScaler(
-            enabled=use_amp and self.device == "cuda"
-        )
+        optimizer = torch.optim.AdamW(params, lr=learning_rate, weight_decay=weight_decay)
 
-        best_val_loss = float("inf")
+        def _lr_lambda(ep: int) -> float:
+            if warmup_epochs > 0 and ep < warmup_epochs:
+                return float(ep + 1) / float(warmup_epochs)
+            progress = (ep - warmup_epochs) / float(max(1, epochs - warmup_epochs))
+            return 0.5 * (1.0 + np.cos(np.pi * min(1.0, max(0.0, progress))))
 
-        for epoch in range(epochs):
-            # ── Training phase ──────────────────────────────────────────────
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_lambda)
+        amp_enabled = use_amp and self.device == "cuda"
+        scaler = torch.cuda.amp.GradScaler(enabled=amp_enabled)
+        ema = ModelEMA(self.model, decay=ema_decay) if ema_decay > 0 else None
+
+        start_epoch = 0
+        best_metric = -1.0
+        self.last_val_logits = None
+        self.last_val_labels = None
+
+        if resume_from and Path(resume_from).exists():
+            ckpt = torch.load(resume_from, map_location=self.device, weights_only=False)
+            self.model.load_state_dict(ckpt.get("raw_model_state_dict", ckpt["model_state_dict"]))
+            if self.preprocessor is not None and ckpt.get("preprocessor_state_dict"):
+                self.preprocessor.load_state_dict(ckpt["preprocessor_state_dict"])
+            if ema is not None and ckpt.get("ema_state_dict"):
+                ema.load_state_dict(ckpt["ema_state_dict"])
+            if ckpt.get("optimizer_state_dict"):
+                optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+            if ckpt.get("scheduler_state_dict"):
+                scheduler.load_state_dict(ckpt["scheduler_state_dict"])
+            if ckpt.get("scaler_state_dict"):
+                scaler.load_state_dict(ckpt["scaler_state_dict"])
+            start_epoch = int(ckpt.get("epoch", -1)) + 1
+            best_metric = float(ckpt.get("best_metric", -1.0))
+            print(f"Resumed from {resume_from} at epoch {start_epoch} (best_{checkpoint_metric}={best_metric:.4f})")
+
+        last_metrics = {"accuracy": 0.0, "macro_f1": 0.0, "macro_f05": 0.0}
+
+        for epoch in range(start_epoch, epochs):
+            self._set_backbone_trainable(epoch >= head_warmup_epochs)
+            self.model.train()
+            if self.preprocessor is not None:
+                self.preprocessor.train()
+
             train_loss, train_correct, train_total = 0.0, 0, 0
 
             for inputs, labels in train_loader:
                 inputs, labels = inputs.to(self.device), labels.to(self.device)
+                raw_inputs = inputs
 
-                # Apply embedded preprocessor during training
-                if self.preprocessor is not None:
-                    inputs = self.preprocessor(inputs)
+                use_mixup = mixup_alpha > 0.0 and inputs.size(0) > 1
+                if use_mixup:
+                    lam = float(np.random.beta(mixup_alpha, mixup_alpha))
+                    perm = torch.randperm(inputs.size(0), device=self.device)
+                    raw_inputs = lam * raw_inputs + (1.0 - lam) * raw_inputs[perm]
+                    targets_a, targets_b = labels, labels[perm]
+
+                student_inputs = self.preprocessor(raw_inputs) if self.preprocessor is not None else raw_inputs
 
                 optimizer.zero_grad()
-                with torch.cuda.amp.autocast(
-                    enabled=use_amp and self.device == "cuda"
-                ):
-                    outputs = self.model(inputs)
-                    loss = criterion(outputs, labels)
+                with torch.cuda.amp.autocast(enabled=amp_enabled):
+                    outputs = self.model(student_inputs)
+                    if use_mixup:
+                        hard_loss = lam * criterion(outputs, targets_a) + (1.0 - lam) * criterion(outputs, targets_b)
+                    else:
+                        hard_loss = criterion(outputs, labels)
+
+                    if teacher is not None:
+                        with torch.no_grad():
+                            t_in = teacher.preprocessor(raw_inputs) if teacher.preprocessor is not None else raw_inputs
+                            teacher_logits = teacher.model(t_in)
+                        t_temp = float(distill_temp)
+                        kd_loss = F.kl_div(
+                            F.log_softmax(outputs / t_temp, dim=1),
+                            F.softmax(teacher_logits / t_temp, dim=1),
+                            reduction="batchmean",
+                        ) * (t_temp * t_temp)
+                        loss = distill_alpha * hard_loss + (1.0 - distill_alpha) * kd_loss
+                    else:
+                        loss = hard_loss
 
                 scaler.scale(loss).backward()
+                if grad_clip > 0:
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(params, grad_clip)
                 scaler.step(optimizer)
                 scaler.update()
+
+                if ema is not None:
+                    ema.update(self.model)
 
                 train_loss += loss.item()
                 _, predicted = torch.max(outputs.data, 1)
                 train_total += labels.size(0)
                 train_correct += (predicted == labels).sum().item()
 
-            train_loss /= len(train_loader)
-            train_acc = 100 * train_correct / train_total
+            train_loss /= max(1, len(train_loader))
+            train_acc = 100.0 * train_correct / max(1, train_total)
+            scheduler.step()
 
-            # ── Validation phase ────────────────────────────────────────────
+            # ── Validation phase (using EMA weights if enabled) ─────────────
             self.model.eval()
             if self.preprocessor is not None:
                 self.preprocessor.eval()
-            val_loss, val_correct, val_total = 0.0, 0, 0
+            backup_state = ema.apply_to(self.model) if ema is not None else None
+
+            val_loss = 0.0
+            all_preds, all_labels, all_logits = [], [], []
 
             with torch.no_grad():
                 for inputs, labels in val_loader:
                     inputs, labels = inputs.to(self.device), labels.to(self.device)
                     if self.preprocessor is not None:
                         inputs = self.preprocessor(inputs)
-                    with torch.cuda.amp.autocast(
-                        enabled=use_amp and self.device == "cuda"
-                    ):
+                    with torch.cuda.amp.autocast(enabled=amp_enabled):
                         outputs = self.model(inputs)
                         loss = criterion(outputs, labels)
                     val_loss += loss.item()
-                    _, predicted = torch.max(outputs.data, 1)
-                    val_total += labels.size(0)
-                    val_correct += (predicted == labels).sum().item()
+                    all_logits.append(outputs.float().cpu().numpy())
+                    all_preds.append(outputs.argmax(dim=1).cpu().numpy())
+                    all_labels.append(labels.cpu().numpy())
 
-            val_loss /= len(val_loader)
-            val_acc = 100 * val_correct / val_total
-            scheduler.step(val_loss)
+            val_loss /= max(1, len(val_loader))
+            preds_np = np.concatenate(all_preds) if all_preds else np.array([], dtype=np.int64)
+            labels_np = np.concatenate(all_labels) if all_labels else np.array([], dtype=np.int64)
+            logits_np = np.concatenate(all_logits, axis=0) if all_logits else None
+
+            last_metrics = compute_classification_metrics(preds_np, labels_np, self.num_classes)
+            current_score = last_metrics.get(checkpoint_metric, last_metrics["macro_f1"])
 
             print(
                 f"Epoch {epoch+1}/{epochs}  "
                 f"train_loss={train_loss:.4f} acc={train_acc:.1f}%  "
-                f"val_loss={val_loss:.4f} acc={val_acc:.1f}%"
+                f"val_loss={val_loss:.4f} acc={last_metrics['accuracy']:.1f}% "
+                f"macro_f1={last_metrics['macro_f1']:.4f} macro_f05={last_metrics['macro_f05']:.4f}"
             )
             if self.preprocessor is not None:
                 gamma = self.preprocessor.log_gamma.exp().item()
                 print(f"  preprocessor γ = {gamma:.4f}")
 
-            if save_path and val_loss < best_val_loss:
-                best_val_loss = val_loss
-                torch.save(self.model.state_dict(), save_path)
-                print(f"  Saved best model → {save_path}")
+            prep_state = self.preprocessor.state_dict() if self.preprocessor is not None else None
 
-            self.model.train()
-            if self.preprocessor is not None:
-                self.preprocessor.train()
+            if save_path and current_score > best_metric:
+                best_metric = current_score
+                self.last_val_logits = logits_np
+                self.last_val_labels = labels_np
+                best_ckpt = {
+                    "epoch": epoch,
+                    "best_metric": best_metric,
+                    "metric_name": checkpoint_metric,
+                    "model_state_dict": {k: v.cpu() for k, v in self.model.state_dict().items()},
+                    "preprocessor_state_dict": {k: v.cpu() for k, v in prep_state.items()} if prep_state else None,
+                }
+                torch.save(best_ckpt, save_path)
+                print(f"  Saved best model ({checkpoint_metric}={best_metric:.4f}) → {save_path}")
+
+            # Restore raw training weights after EMA validation
+            if backup_state is not None:
+                self.model.load_state_dict(backup_state)
+
+            if last_checkpoint_path:
+                Path(last_checkpoint_path).parent.mkdir(parents=True, exist_ok=True)
+                last_ckpt = {
+                    "epoch": epoch,
+                    "best_metric": best_metric,
+                    "metric_name": checkpoint_metric,
+                    "model_state_dict": {k: v.cpu() for k, v in self.model.state_dict().items()},
+                    "raw_model_state_dict": {k: v.cpu() for k, v in self.model.state_dict().items()},
+                    "preprocessor_state_dict": {k: v.cpu() for k, v in prep_state.items()} if prep_state else None,
+                    "ema_state_dict": ema.state_dict() if ema is not None else None,
+                    "optimizer_state_dict": optimizer.state_dict(),
+                    "scheduler_state_dict": scheduler.state_dict(),
+                    "scaler_state_dict": scaler.state_dict(),
+                }
+                torch.save(last_ckpt, last_checkpoint_path)
+
+            if self.last_val_logits is None:
+                self.last_val_logits = logits_np
+                self.last_val_labels = labels_np
 
         if save_path and Path(save_path).exists():
             self._load_weights(save_path)
@@ -684,6 +986,7 @@ class MobileNetClassifier:
         self.model.eval()
         if self.preprocessor is not None:
             self.preprocessor.eval()
+        return last_metrics
 
     def fine_tune_pruned(
         self,
